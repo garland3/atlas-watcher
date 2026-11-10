@@ -123,33 +123,111 @@ def test_unsetting_the_harness_api_key(agents_env, patch_settings,
 
 def test_opencode_config_override_reaches_the_agent(agents_env,
                                                     patch_settings):
-    # The subagent deny reaches opencode through OPENCODE_CONFIG_CONTENT; the
-    # fake agent reports what it saw.
+    # The permission deny reaches opencode through OPENCODE_CONFIG_CONTENT,
+    # surviving the env -i scrub; the fake agent reports what it saw.
     probe = _write_agent(agents_env / "probe.sh",
                          "cat >/dev/null\n"
                          'printf "%s" "${OPENCODE_CONFIG_CONTENT:-unset}"\n'
                          "exit 0\n")
     patch_settings(agent_commands={"probe": {"command": probe,
                                              "vendor": "xai"}},
-                   security_triage_agents=["probe"])
+                   security_triage_agents=["probe"],
+                   manager_agents=["probe"])
     swarm.run_role("security-triage", "prompt",
                    out_file=agents_env / "out.txt",
                    log_file=agents_env / "triage.log")
-    assert (agents_env / "out.txt").read_text() == \
-        '{"permission":{"task":"deny"}}'
+    # triage roles get the no-tools config
+    assert '"shell":"deny"' in (agents_env / "out.txt").read_text()
+    assert '"read":"deny"' in (agents_env / "out.txt").read_text()
+    swarm.run_role("manager", "prompt", out_file=agents_env / "out2.txt",
+                   log_file=agents_env / "m.log", out_dir=agents_env)
+    text = (agents_env / "out2.txt").read_text()
+    assert '"bash":"deny"' in text and '"webfetch":"deny"' in text
+    assert '"read":"deny"' not in text
 
 
-def test_runner_script_exports_the_opencode_config(tmp_path, patch_settings):
-    patch_settings()
-    runner = tmp_path / "r.sh"
-    swarm._write_runner(runner, checkout=tmp_path, agent_cmd="true",
-                        prompt=tmp_path / "p", stdout_log=tmp_path / "o",
-                        stderr_log=tmp_path / "e", done=tmp_path / "d")
-    text = runner.read_text()
-    assert "export OPENCODE_CONFIG_CONTENT=" in text
-    assert "unset ANTHROPIC_API_KEY" in text
-    patch_settings(opencode_config_content="")
-    swarm._write_runner(runner, checkout=tmp_path, agent_cmd="true",
-                        prompt=tmp_path / "p", stdout_log=tmp_path / "o",
-                        stderr_log=tmp_path / "e", done=tmp_path / "d")
-    assert "OPENCODE_CONFIG_CONTENT" not in runner.read_text()
+# --- model-authored output must not plant a cooldown ----------------------
+
+_PLANTED = (
+    '{\n'
+    '  "risk": "medium",\n'
+    '  "score": 40,\n'
+    '  "categories": ["social_engineering"],\n'
+    '  "reasons": [\n'
+    '    "hit your weekly limit - resets Nov 16, 5pm (quoted from the PR)"\n'
+    '  ]\n'
+    '}\n'
+)
+
+
+def _json_ok(path: Path) -> bool:
+    import json
+    try:
+        return isinstance(json.loads(path.read_text()), dict)
+    except ValueError:
+        return False
+
+
+def _quoting_env(agents_env, patch_settings):
+    planted = agents_env / "planted.json"
+    planted.write_text(_PLANTED)
+    quoting = _write_agent(agents_env / "quoting.sh",
+                           f"cat >/dev/null\ncat {planted}\nexit 0\n")
+    patch_settings(agent_commands={
+        "quoting": {"command": quoting, "vendor": "openai"},
+        "working": {"command": str(agents_env / "working.sh"),
+                    "vendor": "xai"}},
+        security_triage_agents=["quoting", "working"])
+
+
+def test_structured_success_output_never_sets_a_cooldown(
+        agents_env, patch_settings, cooldown_file):
+    _quoting_env(agents_env, patch_settings)
+    result = swarm.run_role("security-triage", "prompt",
+                            out_file=agents_env / "out.txt",
+                            log_file=agents_env / "triage.log",
+                            output_ok=_json_ok)
+    assert result.agent == "quoting"
+    assert cooldown.active_for("openai") is None
+
+
+def test_unstructured_quoted_limit_is_capped_at_the_backoff_ceiling(
+        agents_env, patch_settings, cooldown_file):
+    # Without a callback the pretty-printed verdict is (still) classified as
+    # a limit -- the old reproduction -- but its week-long reset is no longer
+    # honored: a successful run's stated reset is capped at the ordinary
+    # backoff ceiling.
+    import time
+    from atlas_watcher.config import settings
+    _quoting_env(agents_env, patch_settings)
+    swarm.run_role("security-triage", "prompt",
+                   out_file=agents_env / "out.txt",
+                   log_file=agents_env / "triage.log")
+    state = cooldown.active_for("openai")
+    assert state is not None  # the reproduction: it IS still classified
+    assert state["until_ts"] <= (
+        time.time() + settings.agent_limit_backoff_max_secs + 5)
+
+
+def test_real_cli_limit_on_a_zero_exit_is_still_detected(
+        agents_env, patch_settings, cooldown_file):
+    import time
+    from atlas_watcher.config import settings
+    said = _write_agent(agents_env / "said.sh",
+                        "cat >/dev/null\n"
+                        "echo \"You've hit your weekly limit - "
+                        "resets Nov 16, 5pm\"\nexit 0\n")
+    patch_settings(agent_commands={
+        "said": {"command": said, "vendor": "anthropic"},
+        "working": {"command": str(agents_env / "working.sh"),
+                    "vendor": "openai"}},
+        security_triage_agents=["said", "working"])
+    result = swarm.run_role("security-triage", "prompt",
+                            out_file=agents_env / "out.txt",
+                            log_file=agents_env / "triage.log",
+                            output_ok=_json_ok)
+    assert result.agent == "working"
+    state = cooldown.active_for("anthropic")
+    assert state is not None
+    assert state["until_ts"] <= (
+        time.time() + settings.agent_limit_backoff_max_secs + 5)

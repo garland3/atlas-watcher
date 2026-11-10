@@ -56,6 +56,22 @@ def cooldown_file() -> Path:
     return LOGS / "cooldown.json"
 
 
+def debounce_file() -> Path:
+    """First-seen times of PR head SHAs (see ``debounce.py``)."""
+    return LOGS / "debounce.json"
+
+
+def health_file() -> Path:
+    """Last-pass summary, alert timestamps and the failed-pass counter
+    (ephemeral runtime state, see ``health.py``)."""
+    return LOGS / "health.json"
+
+
+def lock_dir() -> Path:
+    """Advisory lock files (ledger writes, per-repo clone use; see locks.py)."""
+    return LOGS / "locks"
+
+
 def repo_slug(repo: str) -> tuple[str, str]:
     """Split 'owner/name' into ('owner', 'name'). Raises on malformed input."""
     if repo.count("/") != 1 or not all(repo.split("/")):

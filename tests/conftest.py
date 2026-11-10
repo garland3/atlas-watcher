@@ -84,3 +84,13 @@ def patch_settings(monkeypatch):
 def write_json(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+@pytest.fixture(autouse=True)
+def runtime_state(tmp_path, monkeypatch):
+    """Lock files and the health file never touch the real logs/ directory."""
+    from atlas_watcher import health, locks
+
+    monkeypatch.setattr(locks, "lock_dir", lambda: tmp_path / "locks")
+    monkeypatch.setattr(health, "health_file",
+                        lambda: tmp_path / "logs" / "health.json")

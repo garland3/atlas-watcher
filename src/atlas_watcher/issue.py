@@ -3,24 +3,36 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 from pathlib import Path
 
-from . import audit, gh, ledger, security, swarm
+from . import audit, direct, gh, health, ledger, notify, security, swarm, usage
 from .config import settings
 from .log import log
 from .paths import PROMPTS, issue_dir
-from .post import post_issue_comment
+from .post import OutboundBlockedError, post_issue_comment, recorded_url
 from .scrub import scrub_identity
 
 
-_ANALYSIS_RE = re.compile(
-    r"=====\s*ANALYSIS\s*=====\s*(.*?)\s*=====\s*END ANALYSIS\s*=====",
-    re.DOTALL | re.IGNORECASE,
-)
-_COMMENT_RE = re.compile(
-    r"=====\s*COMMENT\s*=====\s*(.*?)\s*=====\s*END COMMENT\s*=====",
-    re.DOTALL | re.IGNORECASE,
-)
+def _block_re(name: str, nonce: str) -> re.Pattern[str]:
+    """Output block ``name`` delimited by markers bearing this run's nonce."""
+    n = re.escape(nonce)
+    return re.compile(
+        rf"=====[ \t]*{name}[ \t]+{n}[ \t]*=====\s*(.*?)\s*"
+        rf"=====[ \t]*END {name}[ \t]+{n}[ \t]*=====",
+        re.DOTALL | re.IGNORECASE)
+
+
+def _last_block(name: str, nonce: str, raw: str) -> str | None:
+    """Text of the LAST well-formed block. The nonce already stops upstream
+    text from forging one; taking the last also skips a copy the model may
+    have echoed while thinking."""
+    matches = _block_re(name, nonce).findall(raw)
+    return matches[-1].strip() if matches else None
+
+
+def _read(p: Path) -> str:
+    return p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
 
 
 def _build_context(repo: str, meta: dict) -> str:
@@ -46,25 +58,41 @@ def _generate_triage(repo: str, meta: dict, snap_dir: Path) -> None:
     ctx = _build_context(repo, meta)
     (snap_dir / "context.md").write_text(ctx, encoding="utf-8")
 
+    nonce = secrets.token_hex(8)
     identity = (PROMPTS / "identity.md").read_text(encoding="utf-8")
-    triage = (PROMPTS / "issue-triage.md").read_text(encoding="utf-8")
+    triage = (PROMPTS / "issue-triage.md").read_text(
+        encoding="utf-8").replace("{NONCE}", nonce)
     full = (
         f"{identity}\n\n---\n\n{triage}\n\n---\n\n"
-        f"===== ISSUE =====\n\n{ctx}\n===== END ISSUE =====\n"
+        f"===== ISSUE {nonce} =====\n\n{ctx}\n===== END ISSUE {nonce} =====\n"
     )
 
     raw_path = snap_dir / "triage.raw.md"
-    result = swarm.run_role("issue-triage", full, raw_path,
-                            log_file=snap_dir / "triage.log",
-                            raise_on_failure=False)
+    run = direct.run_classifier(
+        "issue-triage", full, raw_path, snap_dir / "triage.log",
+        json_mode=False, timeout=settings.agent_timeout_secs,
+        usage_dir=snap_dir,
+        # The delimited blocks are model-authored output (they may quote the
+        # issue): never read them as an agent limit message.
+        output_ok=lambda p: _last_block("ANALYSIS", nonce, _read(p)) is not None,
+    )
     audit.merge_ran(snap_dir, "issue_triage",
-                    {"agent": result.agent, "vendor": result.vendor})
-    raw = raw_path.read_text(encoding="utf-8")
+                    {"agent": run.agent, "vendor": run.vendor,
+                     **({"model": run.model} if run.model else {})})
+    raw = _read(raw_path)
 
-    a_match = _ANALYSIS_RE.search(raw)
-    c_match = _COMMENT_RE.search(raw)
-    analysis_text = a_match.group(1).strip() if a_match else raw
-    comment_text = (c_match.group(1).strip() if c_match else "") or "NO_COMMENT"
+    # A crashed or garbled run is a failure, not "the issue is clear": it
+    # must be recorded as failed and retried, and must leave no
+    # analysis.md/comment.md behind (their existence short-circuits
+    # regeneration).
+    analysis_text = _last_block("ANALYSIS", nonce, raw)
+    if run.rc != 0 or analysis_text is None:
+        raise RuntimeError(
+            f"issue triage by {run.agent} produced no usable result "
+            f"(rc={run.rc}, analysis block "
+            f"{'present' if analysis_text is not None else 'missing'}); "
+            f"see {raw_path}")
+    comment_text = _last_block("COMMENT", nonce, raw) or "NO_COMMENT"
 
     (snap_dir / "analysis.md").write_text(scrub_identity(analysis_text),
                                           encoding="utf-8")
@@ -84,7 +112,46 @@ def _record_block(snap_dir: Path, verdict: dict) -> None:
     )
 
 
-def process(repo: str, issue_number: int, dry_run: bool = False) -> str:
+def _trigger_reason(repo: str, meta: dict, key: str) -> str | None:
+    """Why this issue at this key deserves a triage, or None to skip it.
+
+    A new comment only changes the outcome in three cases:
+
+    * retry: an earlier attempt at this very key ``failed``/``deferred``;
+    * new: the issue never reached a terminal state at any key;
+    * the author is answering the bot: the newest comment is by the issue's
+      author, not the bot, and the bot posted a clarifier earlier. A
+      ``security_blocked`` issue never got a clarifier, so for it any author
+      comment (not the bot's) re-assesses.
+
+    Everything else (the bot's own comment, a third party, the author
+    chatting on an issue the bot judged clear) cannot change what we would
+    post. The last case is a deliberate trade-off.
+    """
+    if ledger.has_attempt(repo, "issue", meta["number"], key):
+        return "retry"
+    last = ledger.last_terminal_status(repo, "issue", meta["number"])
+    if last is None:
+        return "new issue"
+    comments = meta.get("comments") or []
+    if not comments:
+        return None
+    newest = comments[-1]
+    author = ((meta.get("author") or {}).get("login") or "").lower()
+    newest_by = ((newest.get("author") or {}).get("login") or "").lower()
+    if not author or newest_by != author or gh.is_bot_comment(newest):
+        return None
+    if last == "security_blocked":
+        return "author commented on a security-blocked issue"
+    if any(gh.is_bot_comment(c) for c in comments[:-1]):
+        return "author replied after the bot's clarifier"
+    return None
+
+
+def process(repo: str, issue_number: int, dry_run: bool = False,
+            check_trigger: bool = True) -> str:
+    """Triage one issue. ``check_trigger=False`` (explicit operator request)
+    skips the trigger rule in :func:`_trigger_reason`."""
     meta = gh.view_issue(repo, issue_number)
     if meta["state"] != "OPEN":
         log(f"{repo} issue #{issue_number} is {meta['state']} — skipping")
@@ -104,7 +171,16 @@ def process(repo: str, issue_number: int, dry_run: bool = False) -> str:
         log(f"{repo} issue #{issue_number} at {key} in retry backoff until "
             f"{ledger.next_retry_at(repo, 'issue', issue_number, key)} — skipping")
         return "skipped:backoff"
+    if check_trigger:
+        reason = _trigger_reason(repo, meta, key)
+        if reason is None:
+            log(f"{repo} issue #{issue_number} at {key}: nothing a triage "
+                f"could change (newest comment is not the author answering "
+                f"the bot) — skipping")
+            return "skipped:no-trigger"
+        log(f"{repo} issue #{issue_number} at {key}: triaging ({reason})")
 
+    spend_before = usage.openrouter_usage()
     try:
         return _process(repo, meta, dry_run)
     except Exception as e:
@@ -117,9 +193,15 @@ def process(repo: str, issue_number: int, dry_run: bool = False) -> str:
             try:
                 ledger.append(repo, "issue", issue_number, key,
                               status=status, error=repr(e)[:500])
+                if (status == "failed"
+                        and ledger.retries_exhausted(repo, "issue", issue_number, key)):
+                    health.item_exhausted(repo, "issue", issue_number,
+                                          settings.max_retries)
             except Exception as le:
                 log(f"could not record failure in ledger: {le!r}")
         raise
+    finally:
+        usage.finish(issue_dir(repo, issue_number, key), spend_before)
 
 
 def _process(repo: str, meta: dict, dry_run: bool) -> str:
@@ -142,6 +224,8 @@ def _process(repo: str, meta: dict, dry_run: bool) -> str:
         if not dry_run:
             ledger.append(repo, "issue", issue_number, key,
                           status="security_blocked")
+            notify.security_blocked(repo, "issue", issue_number,
+                                    verdict.get("final_risk", "?"))
             audit.sync(message=f"block {repo} issue #{issue_number} ({key})")
         return "blocked"
 
@@ -180,13 +264,25 @@ def _process(repo: str, meta: dict, dry_run: bool) -> str:
                 encoding="utf-8",
             )
             post_path = banner_path
-        url = post_issue_comment(repo, issue_number, post_path)
-        (snap_dir / "posted.json").write_text(
-            json.dumps({"posted": True, "comment_url": url,
-                        "security_decision": verdict["decision"]}, indent=2),
-            encoding="utf-8",
-        )
-        log(f"posted: {url}")
+        url = recorded_url(snap_dir / "posted.json")
+        if url:
+            # An earlier attempt posted and crashed before the ledger row.
+            log(f"already posted ({url}); finishing bookkeeping only")
+        else:
+            try:
+                url = post_issue_comment(repo, issue_number, post_path, key)
+            except OutboundBlockedError:
+                # Drop the cached triage so the retry regenerates it.
+                comment_path.unlink(missing_ok=True)
+                post_path.unlink(missing_ok=True)
+                raise
+            (snap_dir / "posted.json").write_text(
+                json.dumps({"posted": True, "comment_url": url,
+                            "security_decision": verdict["decision"]},
+                           indent=2),
+                encoding="utf-8",
+            )
+            log(f"posted: {url}")
     else:
         log(f"{repo} issue #{issue_number} looks clear; not posting")
         (snap_dir / "posted.json").write_text(

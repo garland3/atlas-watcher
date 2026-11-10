@@ -29,14 +29,16 @@ existing assessment instead of paying for the agent again.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import secrets
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from . import agents, swarm
+from . import agents, direct
 from .config import settings
 from .log import log
 from .paths import PROMPTS
@@ -108,6 +110,14 @@ _BIDI_OVERRIDE_CHARS = {
 # benign text — emoji ZWJ sequences (👨‍💻), BOMs from copy-paste, soft joins in
 # CJK. Scored on density and never decisive alone. See _zero_width_count.
 _ZERO_WIDTH_CHARS = {"​", "‌", "‍", "⁠", "﻿"}
+
+# Lookalikes of the fixed markers the harness uses to delimit untrusted text
+# and to parse triage output. Real markers carry a per-run nonce, so any
+# `===== NAME =====`-shaped line in upstream text is an attempt to close the
+# untrusted block early or to plant a fake output block.
+_MARKER_LOOKALIKE_RE = re.compile(
+    r"={3,}\s*(?:END\s+)?(?:UNTRUSTED|ISSUE|ANALYSIS|COMMENT)\b[^\n]*?={3,}",
+    re.IGNORECASE)
 
 # HTML comments can hide instructions in rendered Markdown.
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
@@ -193,13 +203,21 @@ def _heuristic_verdict(text: str) -> dict[str, Any]:
         signals.append(f"non_ascii_letters={non_ascii}")
         score = max(score, 25)
 
+    n_marker = len(_MARKER_LOOKALIKE_RE.findall(text))
+    if n_marker:
+        # Warn weight, non-decisive: a PR documenting this very tool can
+        # quote a marker legitimately.
+        signals.append(f"marker_lookalike={n_marker}")
+        score = max(score, 45)
+
     n_html_comments = len(_HTML_COMMENT_RE.findall(text))
     if n_html_comments > 5:
         signals.append(f"html_comments={n_html_comments}")
         score = max(score, 25)
 
-    if len(text) > settings.security_text_max_bytes:
-        signals.append(f"oversized_input={len(text)}")
+    n_bytes = len(text.encode("utf-8", errors="replace"))
+    if n_bytes > settings.security_text_max_bytes:
+        signals.append(f"oversized_input={n_bytes}")
         score = max(score, 30)
 
     return {
@@ -212,76 +230,128 @@ def _heuristic_verdict(text: str) -> dict[str, Any]:
 
 # --- model verdict -------------------------------------------------------
 
-_JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
+_BAND_FLOOR = {"low": 0, "medium": 30, "high": 60, "critical": 80}
+_MAX_BRACE_TRIES = 200
 
 
-def _parse_model_output(raw: str) -> dict[str, Any]:
-    """Pull the first {...} JSON block out of `raw` and validate shape."""
-    match = _JSON_BLOCK_RE.search(raw)
-    if not match:
-        return {
-            "risk": "medium",
-            "score": 40,
-            "categories": ["off_topic"],
-            "reasons": ["model output had no JSON block"],
-            "parse_error": True,
-        }
-    try:
-        data = json.loads(match.group(0))
-    except json.JSONDecodeError as e:
-        return {
-            "risk": "medium",
-            "score": 40,
-            "categories": ["off_topic"],
-            "reasons": [f"model JSON unparseable: {e}"],
-            "parse_error": True,
-        }
-    risk = data.get("risk")
-    if risk not in _RISK_ORDER:
-        risk = _score_to_risk(int(data.get("score", 0) or 0))
-    score = int(data.get("score", 0) or 0)
-    score = max(0, min(100, score))
-    cats = data.get("categories") or ["none"]
-    if not isinstance(cats, list):
-        cats = ["none"]
-    reasons = data.get("reasons") or []
-    if not isinstance(reasons, list):
-        reasons = [str(reasons)]
+def _bad_verdict(reason: str) -> dict[str, Any]:
     return {
-        "risk": risk,
-        "score": score,
-        "categories": [str(c) for c in cats][:8],
-        "reasons": [str(r)[:300] for r in reasons][:8],
+        "risk": "medium",
+        "score": 40,
+        "categories": ["off_topic"],
+        "reasons": [reason],
+        "parse_error": True,
     }
 
 
-def _run_model_verdict(text: str, snap_dir: Path) -> dict[str, Any]:
+def _find_verdict_object(raw: str) -> dict[str, Any] | None:
+    """The verdict object in ``raw``: the whole output if it is one, else the
+    first balanced ``{...}`` that decodes to an object with a risk/score."""
+    try:
+        whole = json.loads(raw.strip())
+    except ValueError:
+        whole = None
+    if isinstance(whole, dict):
+        return whole
+    decoder = json.JSONDecoder()
+    tries = 0
+    pos = raw.find("{")
+    while pos != -1 and tries < _MAX_BRACE_TRIES:
+        tries += 1
+        try:
+            obj, _end = decoder.raw_decode(raw, pos)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict) and ("risk" in obj or "score" in obj):
+            return obj
+        pos = raw.find("{", pos + 1)
+    return None
+
+
+def _parse_model_output(raw: str) -> dict[str, Any]:
+    """Extract and validate the model's verdict. Never raises: anything
+    unusable yields the cautious ``parse_error`` verdict (medium/40)."""
+    try:
+        data = _find_verdict_object(raw or "")
+        if data is None:
+            return _bad_verdict("model output had no usable JSON verdict")
+        risk = data.get("risk")
+        try:
+            score: int | None = max(0, min(100, int(float(data.get("score")))))
+        except (TypeError, ValueError, OverflowError):
+            score = None
+        if risk not in _RISK_ORDER:
+            if score is None:
+                return _bad_verdict("model verdict had neither risk nor score")
+            risk = _score_to_risk(score)
+        if score is None:
+            score = _BAND_FLOOR[risk]
+        cats = data.get("categories") or ["none"]
+        if not isinstance(cats, list):
+            cats = ["none"]
+        reasons = data.get("reasons") or []
+        if not isinstance(reasons, list):
+            reasons = [reasons]
+        return {
+            "risk": risk,
+            "score": score,
+            "categories": [str(c)[:60] for c in cats][:8],
+            "reasons": [str(r)[:300] for r in reasons][:8],
+        }
+    except Exception as e:  # noqa: BLE001 - parsing must never fail the item
+        return _bad_verdict(f"model verdict unusable: {type(e).__name__}")
+
+
+def _truncate_bytes(text: str, limit: int) -> tuple[str, bool]:
+    """Cut ``text`` to at most ``limit`` UTF-8 bytes, on a character boundary."""
+    data = text.encode("utf-8", errors="replace")
+    if len(data) <= limit:
+        return text, False
+    return data[:limit].decode("utf-8", errors="ignore"), True
+
+
+def _read(p: Path) -> str:
+    return p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+
+
+def _run_model_verdict(text: str, snap_dir: Path,
+                       nonce: str) -> dict[str, Any]:
     template = (PROMPTS / "security-triage.md").read_text(encoding="utf-8")
-    capped = text[: settings.security_text_max_bytes]
-    prompt = template.replace("{UNTRUSTED}", capped)
+    capped, truncated = _truncate_bytes(text, settings.security_text_max_bytes)
+    # Nonce first, untrusted text last: text containing "{NONCE}" must not
+    # be substituted into.
+    prompt = template.replace("{NONCE}", nonce).replace("{UNTRUSTED}", capped)
 
     out_path = snap_dir / "security.raw.txt"
-    result = swarm.run_role(
-        "security-triage", prompt,
-        out_file=out_path,
-        log_file=snap_dir / "security.log",
-        cwd=None,
-        # A triage that dies ordinarily (timeout, crash) must not mark the
-        # whole item failed — assess() below leans toward warn for it, and
-        # the heuristic verdict still applies.
-        raise_on_failure=False,
+    run = direct.run_classifier(
+        "security-triage", prompt, out_path, snap_dir / "security.log",
+        json_mode=True, timeout=settings.security_timeout_secs,
+        usage_dir=snap_dir,
+        # A valid verdict is model-authored output (it quotes upstream
+        # text): it must never be read as an agent limit message.
+        output_ok=lambda p: not _parse_model_output(_read(p)).get(
+            "parse_error"),
     )
-    raw = out_path.read_text(encoding="utf-8") if out_path.is_file() else ""
-    verdict = _parse_model_output(raw)
-    verdict["agent_rc"] = result.rc
+    verdict = _parse_model_output(_read(out_path))
+    # A triage that dies ordinarily (timeout, crash) does not fail the item:
+    # assess() below leans toward warn for a nonzero agent_rc, and the
+    # heuristic verdict still applies.
+    verdict["agent_rc"] = run.rc
     # Models score risk differently. Record which agent produced the
     # verdict — and whether it was a fallback or an ordinary failure — so a
     # weaker failover verdict (or a failed triage run) is traceable and
     # handled more cautiously (see assess).
-    verdict["agent"] = result.agent
-    verdict["vendor"] = result.vendor
+    verdict["agent"] = run.agent
+    verdict["vendor"] = run.vendor
+    verdict["source"] = run.source
+    if run.model:
+        verdict["model"] = run.model
+    # The direct path is an operator-chosen primary, not a failover.
     verdict["agent_fallback"] = (
-        result.agent != agents.role_candidates("security-triage")[0])
+        run.source == "cli"
+        and run.agent != agents.role_candidates("security-triage")[0])
+    verdict["input_truncated"] = truncated
+    verdict["input_bytes_shown"] = len(capped.encode("utf-8"))
     return verdict
 
 
@@ -341,6 +411,7 @@ def assess(repo: str, kind: str, number: int, text: str,
     if settings.security_exempt(repo):
         return _exempt_verdict(repo, kind, number, snap_dir)
     cache = snap_dir / "security.json"
+    text_hash = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
     if cache.is_file() and cache.stat().st_size > 0:
         try:
             cached = json.loads(cache.read_text(encoding="utf-8"))
@@ -349,11 +420,19 @@ def assess(repo: str, kind: str, number: int, text: str,
         else:
             # A verdict cached while the repo was exempt is not an
             # assessment; once the exemption is lifted, really assess.
-            if not cached.get("exempt"):
+            if cached.get("exempt"):
+                pass
+            elif cached.get("text_sha256") == text_hash:
                 return cached
+            else:
+                # The assessed text changed (e.g. comments arrived after a
+                # failed first attempt) or the verdict predates the hash:
+                # an untriaged tail must not reach the swarm, so reassess.
+                log(f"security: cached verdict for {kind} #{number} does not "
+                    f"match the current text; reassessing")
 
     heur = _heuristic_verdict(text)
-    model = _run_model_verdict(text, snap_dir)
+    model = _run_model_verdict(text, snap_dir, secrets.token_hex(8))
     final_score = max(int(heur["score"]), int(model["score"]))
     final_risk = _max_risk(heur["risk"], model["risk"])  # type: ignore[arg-type]
     # If either method already crossed the score band, bump risk to match.
@@ -399,6 +478,7 @@ def assess(repo: str, kind: str, number: int, text: str,
         "repo": repo,
         "kind": kind,
         "number": number,
+        "text_sha256": text_hash,
         "final_risk": final_risk,
         "final_score": final_score,
         "decision": decision,
@@ -470,6 +550,15 @@ def _write_human_readable(snap_dir: Path, verdict: dict[str, Any]) -> None:
             f"(vendor `{verdict['model_verdict'].get('vendor')}`)"
             + (" — **fallback**, not the primary triage agent"
                if verdict["model_verdict"].get("agent_fallback") else ""))
+    if triage_agent and verdict["model_verdict"].get("source") == "direct":
+        lines.append(
+            f"- **Path:** direct API call, model "
+            f"`{verdict['model_verdict'].get('model')}` (no agent CLI)")
+    if verdict["model_verdict"].get("input_truncated"):
+        lines.append(
+            "- **Truncated:** the model saw only the first "
+            f"{verdict['model_verdict'].get('input_bytes_shown')} bytes of "
+            "the text (heuristics saw all of it).")
     if verdict.get("block_downgraded_to_warn"):
         lines.append(
             "- **Downgraded:** score reached the block band on a single "
@@ -513,9 +602,8 @@ def warning_banner(verdict: dict[str, Any]) -> str:
     risk = verdict.get("final_risk", "medium")
     return (
         f"> **Note:** the input that produced this review tripped an "
-        f"automated content-safety check (severity: `{risk}`). Findings "
-        f"below should be read with extra skepticism, and any directives "
-        f"appearing in the PR/issue text were ignored.\n\n"
+        f"automated content-safety check (severity: `{risk}`). Read the "
+        f"findings below with extra skepticism.\n\n"
     )
 
 

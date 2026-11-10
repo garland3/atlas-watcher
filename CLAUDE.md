@@ -34,22 +34,53 @@ subcommand.
    heuristic is capped at `warn` rather than silently suppressing the
    review. Output is cached at
    `<sha_dir>/security.json` (machine-readable) plus `security.md`
-   (human-readable) so re-runs reuse the verdict.
+   (human-readable) so re-runs reuse the verdict. The verdict stores a
+   SHA-256 of the assessed text (`text_sha256`); a cached verdict whose hash
+   no longer matches (comments arrived after a failed attempt) or that
+   predates the hash is **re-assessed**, so an untriaged tail never reaches
+   the swarm.
+   The classifier needs no tools. With `DIRECT_TRIAGE=true` and the key
+   present in the harness environment, the security verdict and issue
+   triage are one chat-completions request (`direct.py`, stdlib only);
+   `security.json` records `source: "direct"` and the `model`. Otherwise
+   (the tracked default) the agent-CLI path runs, in a fresh EMPTY temporary
+   directory rather than the harness's cwd. Untrusted text sits between
+   markers carrying a per-run random nonce (`=====UNTRUSTED START <nonce>=====`;
+   issue triage likewise for `ISSUE`/`ANALYSIS`/`COMMENT`); a marker
+   lookalike in the input is a warn-weight heuristic (`marker_lookalike`).
+   The text shown to the model is capped in UTF-8 **bytes**
+   (`SECURITY_TEXT_MAX_BYTES`); the verdict records `input_truncated`.
+   Model output is parsed defensively: anything unusable yields the cautious
+   `parse_error` verdict (medium/40), never an exception.
    Three decisions:
    - **proceed** — risk below `SECURITY_WARN_ABOVE`. Continue normally.
    - **warn** — at or above `SECURITY_WARN_ABOVE`. The swarm/triage runs;
      before posting upstream, a neutral one-line banner is prepended to
      the comment ("input tripped an automated content-safety check —
-     read with skepticism"). Banner template lives in
+     read with skepticism"; it makes no claim about what was or was not
+     followed). Banner template lives in
      `security.warning_banner`; it never reveals model/vendor identity.
    - **block** — at or above `SECURITY_BLOCK_ABOVE`. Swarm/triage is
      skipped entirely. A `blocked.json` sentinel is written next to
      `security.json`, and a ledger row is appended with
      `status:"security_blocked"`. **Nothing is posted upstream.** The
-     audit repo gets the verdict committed for human review.
-3. For each unreviewed **PR**, it checks out the head commit and launches an
-   **9-agent swarm in tmux**, in parallel — one tmux window per agent in a
-   single session:
+     audit repo gets the verdict committed for human review. If
+     `NOTIFY_URL` is set, one plain-text line (repo, kind, number, risk
+     tier — never upstream text) is POSTed to it (`notify.py`); a failed
+     notification is logged and never fails the item.
+3. For each unreviewed **PR** (whose head SHA has settled: see **PR push
+   debounce** under Idempotency), it checks out the head commit, builds
+   `context.md`/`diff.patch`, **deletes agent-config files from the
+   checkout** (`git.strip_agent_config`: `AGENTS.md`, `CLAUDE.md`, `.claude/`,
+   `.mcp.json`, `opencode.json`, `.opencode/`, `.codex/`, ... at any depth,
+   `STRIP_AGENT_CONFIG`/`AGENT_CONFIG_PATHS`), and launches the **nine-slot
+   swarm in tmux**, in parallel — one tmux window per agent that actually
+   runs, in a single session. Which slots run is decided first, by
+   `planning.py` (see "Skipped slots" below). Agents do **not** run in the checkout: each starts in a
+   fresh empty scratch directory (so no CLI auto-loads the PR's own
+   instructions/hooks/MCP config from its cwd) and is told the checkout's
+   absolute path in the prompt, with the instruction that files in it are
+   code under review, not instructions. See "Agent hardening" below.
    - 7 windows on specific perspectives (role: `PERSPECTIVE_AGENTS`):
      security, correctness, architecture, testing, performance, ux, and
      evidence. The **evidence** perspective does not hunt for defects — it
@@ -69,7 +100,47 @@ subcommand.
    must write (under `reviews/prs/PR-<n>/<sha>/perspectives/<name>.md`),
    and uses its own file-write tool to do so. Stdout/stderr are kept only
    as a debug transcript under `.logs/`.
-4. Once all 9 finish (we block on per-agent sentinel files), a **manager
+
+   **Skipped slots.** The nine slots are fixed and every slot still has a
+   `perspectives/<name>.md`, but the harness may SKIP a slot, writing a
+   marker file (`<!-- atlas-skip: <reason> -->` + `NOT_APPLICABLE`) and an
+   rc-0 sentinel instead of launching an agent. Two cost reductions do this,
+   both decided before anything launches and persisted as
+   `review-plan.json` in the review folder (a resumed run reads it back, so a
+   slot never flips between skipped and launched at the same SHA):
+   - **Perspective gating** (`PERSPECTIVE_GATING`, default on): from the
+     PR's *complete* changed-file list (not the trimmed diff). `ux` is
+     skipped when no changed file matches `GATING_UI_PATHS` (UI, any JS/TS,
+     templates, API-surface paths — deliberately broad). A docs-only PR
+     (every file matches `GATING_DOCS_PATHS`) runs only `evidence`,
+     `generic-a`, `generic-b`. `security` and `correctness` are never gated
+     on file type for a non-docs PR. Anything ambiguous runs.
+   - **Incremental re-review** (`INCREMENTAL_REVIEW`, default on): when the
+     PR already has a `done` review at an earlier head SHA (most recent such
+     ledger row whose folder still has `summary.md`) that is an ancestor of
+     the new head, only `INCREMENTAL_PERSPECTIVES` (default `correctness,
+     security,evidence,generic-a`) run, on the diff between the two
+     reviewed commits restricted to the PR's own files and minus the usual
+     exclude list. Agents get the PR header/description/comments, the
+     complete files-changed list, the previous summary (fenced, labelled
+     data not instructions), and only that diff. The manager gets the
+     previous summary and must describe the WHOLE PR: unresolved earlier
+     required changes carry over. A full review runs instead when there is
+     no earlier review, the history was rewritten (non-ancestor), the
+     incremental diff is empty or over `INCREMENTAL_MAX_BYTES`, or
+     `INCREMENTAL_MAX_STREAK` incremental reviews in a row have run (the
+     ledger `done` row carries `mode`). `atlas-watcher pr <n> --full`
+     forces full.
+   Both reductions are dropped if the remaining slots' role lists could not
+   reach `MIN_SWARM_VENDORS`. A skipped slot is completed (never launched,
+   never a stub), is recorded `{"skipped": true, "reason": ...}` in
+   `agents.json`, never counts as a vendor, and is never a diversity re-run
+   target; the "all agents failed" check ignores it. `diff.patch` stays the
+   complete PR diff; `incremental.diff`, `previous-summary.md` and the plan
+   (`metadata.json` `ran.plan`: mode, base SHA, skipped slots, gating
+   decision) sit beside it. **Nothing posted may mention that a review was
+   incremental or partial, or which checks ran** (one voice).
+4. Once every launched slot finishes (we block on per-agent sentinel files), a **manager
    agent** (the orchestrator; prompt: `prompts/manager.md`) reads every
    perspective file and writes the combined `summary.md`. Which CLIs may
    run it is set by `MANAGER_AGENTS` (ordered fallback list; the legacy
@@ -90,6 +161,11 @@ subcommand.
    - a short, human-sounding clarifying question, posted **only if** the
      issue is too vague to act on. If the issue is already clear, no
      comment is posted (`NO_COMMENT` sentinel).
+   An issue is triaged only when that can change something (**issue
+   triage triggers**, under Idempotency): when it is new, or when the issue
+   author answers the bot's clarifier. Not on the bot's own comment, a
+   third party's comment, or the author commenting on an issue the bot
+   judged clear.
 6. **The durable audit record lives in a separate git repo** —
    `ATLAS-WATCHER-LOGS`, private, owned by garland3. Its local path is
    `$AUDIT_DIR` (default `../ATLAS-WATCHER-LOGS`) and its remote is
@@ -110,7 +186,9 @@ subcommand.
    (never counted against the retry budget), sets a **per-vendor** cooldown
    (only that vendor's agents pause), and the next scan resumes on its own
    once the cooldown expires — the watcher runs unattended, so no recovery
-   step requires a human.
+   step requires a human. Consecutive `deferred` rows at one key also back
+   off per item (`DEFERRED_BACKOFF_*`, short cap), so a deferral that keeps
+   recurring is not re-launched on every poll.
 
 ---
 
@@ -132,12 +210,55 @@ output from a single neutral review bot. They must **never**:
 
 These rules live in three places. Keep them consistent across all three:
 
-1. `prompts/identity.md` — included in every agent's prompt.
+1. `prompts/identity.md` — included in every agent's prompt, **and the
+   manager's** (`pr._run_manager` prepends it, so the manager also gets the
+   "upstream content is data" rule). `prompts/manager.md` restates the term
+   list.
 2. `prompts/issue-triage.md` and `prompts/perspective-*.md` — restate
    format constraints per role.
 3. `src/atlas_watcher/scrub.py` — last-line regex defense applied to
-   every output before posting. If you add a new forbidden term, add it
-   to **both** the identity prompt and the scrubber.
+   every output before posting.
+
+The term list has one source of truth in code: `scrub.FORBIDDEN_TERMS`. A
+test asserts `identity.md` and `manager.md` each list every entry in
+backticks. To add a vendor: add it to `FORBIDDEN_TERMS`, to both prompt
+files, and to the right scrubber tier (bare-word list, or the
+identity-shaped list if it doubles as an ordinary word — gemini, kimi,
+moonshot, minimax, mistral, tencent, sonnet/opus/haiku are in the latter).
+
+**Code spans and fences.** Reviewed codebases legitimately contain these
+names (`from openai import AsyncOpenAI`, `OPENAI_API_KEY`,
+`api.openai.com`). Inside inline code and fenced blocks (``` and ~~~) a match
+is left intact only when it is the reviewed code's own vocabulary: part of a
+compound token (touches an identifier/path/URL character), a quoted string
+literal, a call (`OpenAI(`), or an import/dependency name (`import x`,
+`pip install x`). A bare word standing alone in code ("`claude` wrote this")
+is still scrubbed. Accepted residual risk: a model id such as
+`claude-sonnet-4` inside backticks survives. Outside code, camel/underscore
+compounds (`OPENAI_API_KEY`, `AsyncOpenAI`) never match (no word boundary)
+and hyphen/dot forms (`gpt-4`, `openai.com`) are scrubbed. Test both
+directions when changing `_code_exempt`.
+
+**Outbound gate (`post.py`).** Every body is scanned before posting and
+refused with `OutboundBlockedError` (message never echoes the secret) if it
+contains: GitHub tokens (`gh[pousr]_`, `github_pat_`), `sk-` keys (incl.
+`sk-or-`, `sk-ant-`; tail must contain a digit), `xai-` keys, AWS access key
+ids, a PEM private-key header followed by key-like base64, `Authorization:
+Bearer` values, or the literal value (>= 12 chars) of any process
+environment variable whose name contains KEY/TOKEN/SECRET/PASSWORD/CREDENTIAL.
+Obvious placeholders and bare env-var names still post. A hit is a normal
+exception, so `process()` records a `failed` ledger row (bounded by
+`MAX_RETRIES`), and the cached `summary.md` / `comment.md` is deleted so the
+retry regenerates. Bodies are also capped at `MAX_COMMENT_CHARS` (60,000,
+after banner and signature), truncated at a line boundary with a neutral note.
+
+**Verdict validation.** `verdict.py` defines the four verdict strings
+(`VERDICTS`; a test checks they match `prompts/manager.md`). `_run_manager`
+raises (and deletes `summary.md`) unless there is exactly one `## Verdict`
+section with exactly one of them; a cached summary failing the check is
+discarded and regenerated rather than reused. `REVIEW_ROUND` counts only
+signed comments authored by `gh.current_login()` (the account the bot posts
+as), so a third party quoting the signature cannot advance the round.
 
 One deliberate exemption: **dot-directory paths quoted from the reviewed
 codebase** (`~/.claude/skills`, `.codex/config`) are left intact. They are
@@ -181,11 +302,18 @@ atlas-watcher/
 │   ├── paths.py                    # filesystem layout
 │   ├── log.py                      # rich console logger
 │   ├── ledger.py                   # append + has_done over ledger.jsonl
-│   ├── scrub.py                    # scrub_identity, sign_comment
+│   ├── scrub.py                    # scrub_identity, sign_comment, FORBIDDEN_TERMS
 │   ├── gh.py                       # gh CLI wrappers (list/view/comment)
-│   ├── git.py                      # PR checkout / diff helpers
-│   ├── swarm.py                    # 9-agent tmux orchestrator + run_role
-│   ├── post.py                     # only path to gh ... comment (signs body)
+│   ├── git.py                      # hardened PR checkout (by SHA, detached), diff, export_tree
+│   ├── usage.py                    # token/cost telemetry + `costs` aggregation
+│   ├── errors.py                   # TransientInfraError + stderr classifier
+│   ├── health.py                   # pass summary, rate-limited alerts, status data
+│   ├── locks.py                    # flock: ledger writes, per-repo clone
+│   ├── swarm.py                    # nine-slot tmux orchestrator + skip markers + run_role
+│   ├── planning.py                 # which slots run: gating + incremental plan
+│   ├── sandbox.py                  # hardened launch: env -i allowlist,
+│   │                               #   {out_dir}/{checkout} placeholders, bwrap
+│   ├── post.py                     # only path to gh ... comment (secret scan, signs, length cap)
 │   ├── pr.py                       # process(pr_number)
 │   ├── issue.py                    # process(issue_number)
 │   └── audit.py                    # init/commit/push the audit-record repo
@@ -248,7 +376,15 @@ ATLAS-WATCHER-LOGS/
 ```
 
 Everything under `perspectives/.runners/`, `.sentinels/`, `.logs/`, plus
-`*.log` and `*.raw.txt`, is **gitignored in the audit repo**. Those are
+`*.log`, `*.raw.txt`, `perspectives/.*.prompt.md`, `*.signed` (post.py's
+regenerable signed copy) and `*.rerun-bak` (swarm diversity re-run backups),
+is **gitignored in the audit repo**. `summary.warned.md` / `comment.warned.md`
+are deliberately NOT ignored: with a warning banner they are exactly the text
+posted upstream (`summary.md` is the banner-less original), so they are
+record. `audit.update_gitignore()` (run by `ensure_repo` and `sync`) appends
+any template pattern missing from an existing audit `.gitignore` without
+removing operator lines. Disk is reclaimed by `atlas-watcher prune` (below).
+Those are
 runtime transcripts, not record: they never pass through `scrub.py`, so they
 can carry model/vendor identity. They stay on disk for debugging and are
 never committed. Dropping them cut the tracked file count from 28,641 to
@@ -277,20 +413,38 @@ uv run atlas-watcher --help
 uv run atlas-watcher config              # show resolved settings
 uv run atlas-watcher scan                # one pass over open PRs + issues, then sync
 uv run atlas-watcher loop                # poll forever (POLL_INTERVAL_SECS)
-uv run atlas-watcher pr 42               # one PR end to end
-uv run atlas-watcher issue 99            # one issue end to end
+uv run atlas-watcher pr 42               # one PR end to end (bypasses the push debounce)
+uv run atlas-watcher issue 99            # one issue end to end (bypasses the trigger rule)
 uv run atlas-watcher pr 42 --dry-run     # do everything except post
+uv run atlas-watcher pr 42 --full        # force a full review (no incremental re-review)
 uv run atlas-watcher audit-init          # bootstrap the audit-record repo
 uv run atlas-watcher sync                # commit & push reviews/ + ledger/
 uv run atlas-watcher cooldown            # show the agent rate-limit cooldown
+uv run atlas-watcher status              # last pass, cooldowns, backoff/exhausted/
+                                         #   deferred/stuck items, debounced PRs
+uv run atlas-watcher costs --days 7      # total recorded token/cost usage (--json for raw)
+uv run atlas-watcher prune --dry-run     # count/bytes of debris prune would free
+uv run atlas-watcher prune --days 14     # delete debris older than 14 days
+uv run atlas-watcher untrack-ignored     # PRINT `git rm --cached` cmds for tracked debris
 ```
+
+`prune` (module `prune.py`) deletes only runtime debris (`.logs/`,
+`.runners/`, `.sentinels/`, `perspectives/.*.prompt.md`, `*.log`,
+`*.raw.txt`, `*.signed`, `*.rerun-bak`) older than N days, and **only inside
+finished items**: a ledger row of `done`/`security_blocked` backed by
+`posted.json`/`blocked.json` (`ledger.terminal_item_dirs`). Items that are
+`failed`, `deferred`, in flight, dry-run-only or unledgered are skipped,
+because the resumable swarm reads sentinels/`.rerun-bak`
+(`swarm._agent_completed`) and `ledger._failure_was_limit` reads logs. Durable
+record is never matched (classification is by path). `untrack-ignored` only
+prints commands; it never touches the audit index or history.
 
 `cooldown --clear` exists only to debug a stuck timer; recovery is
 automatic. Cooldowns are shown **per vendor** (the accounts behind the
 agents), not as one global switch. A swarm is **resumable**: an agent whose
 sentinel exists with `rc=0` and whose findings file is real is not re-run,
 so a retry after a manager failure (or a rate-limit pause) re-executes only
-the agents that actually need it, not the whole 9-agent swarm.
+the agents that actually need it, not the whole swarm.
 
 Watch a live swarm from another shell:
 
@@ -348,6 +502,80 @@ the repo field is load-bearing.
   model must not burn every other vendor's quota in turn. A missing binary
   on the *last* candidate is a configuration error and fails the run
   normally (a `failed` row), so it surfaces instead of looping forever.
+  A launch-chain exit status of **125/126/127** (`timeout`/`env` failed;
+  command not executable; command not found) is infrastructure too and
+  fails over like a missing binary. **124** (timed out) and **137**
+  (ignored TERM, killed by `timeout -k`) are the item's problem: ordinary
+  failures, never a failover. The auth classifier only treats
+  "unauthorized" as auth in the shapes a CLI prints (`401 Unauthorized`,
+  `error: unauthorized`, a line that opens with it); on stdout (model-written
+  review text) only a line that itself opens like an error counts, stderr is
+  searched in full.
+- **Deliberate exception to "ordinary failures never fail over": the
+  manager.** It is the most common failure in the ledger (exits 0 without
+  writing `summary.md`). Before failing the item, `pr._run_manager` (a)
+  *salvages* a body from the manager's stdout if it passes the same verdict
+  validation as a written summary (text before the first heading is
+  dropped), and (b) makes at most ONE extra attempt on the next candidate
+  when the first produced no valid summary or one that fails verdict
+  validation. A second failure fails the item (`InvalidVerdictError` or "did
+  not produce"); a limit on the retry defers it. Bounded to one extra
+  attempt per run. Swarm slots have a similar salvage: a slot that wrote no
+  findings file but whose stdout holds >= `SALVAGE_MIN_CHARS` (800) of
+  review text that is not error-shaped (checked after limit/auth/launch
+  classification, never over a file the agent wrote, never for stub/skip
+  markers) is recorded with `"salvaged": true` instead of being stubbed.
+- **Transient infrastructure errors defer, they do not fail.** `gh.py` and
+  `git.py` raise `errors.TransientInfraError` for a timeout
+  (`GH_TIMEOUT_SECS`, default 120; `GIT_TIMEOUT_SECS`, default 600 — every
+  harness `gh`/`git` call has one) and for a `gh`/`git fetch`/`clone`
+  failure whose stderr looks like transport (5xx, rate limit, DNS, reset;
+  unrecognised wording defaults to transient). It is in
+  `swarm.DEFERRED_ERRORS`, so the item gets a `deferred` row and the
+  deferred backoff, never burning `MAX_RETRIES`. NOT transient: 404/410/422,
+  auth/permission refusals, "could not resolve to <object>", a commit that
+  cannot be found, validation errors, outbound-gate blocks. A persistently
+  transient item shows up under `status` as stuck.
+- **Posting is idempotent.** `post.py` appends a hidden marker
+  `<!-- review-id:<kind>:<number>:<key> -->` (kind, number, head SHA /
+  comment-count snapshot, nothing else) AFTER fitting the length cap, and
+  re-scans the final body for secrets. Before posting it (1) trusts a real
+  `comment_url` already in `posted.json` and only finishes bookkeeping, and
+  (2) fetches the item's comments fresh and, if one by the authenticated
+  account carries the signature AND the same marker, records its URL instead
+  of posting (so a crash between post and ledger row, or a relocated
+  `AUDIT_DIR`, cannot double-post). A failed lookup fails closed (nothing
+  posted). The marker is never written to `summary.md`.
+- **Hung agents.** Agents run under `timeout -k AGENT_KILL_GRACE_SECS`
+  (SIGTERM, then SIGKILL). `timeout` may not signal the agent's children
+  (uutils does not), so the harness also SIGKILLs the launch's whole session
+  afterwards (`swarm._kill_session`: the tmux pane's session, or the
+  `start_new_session` of a single-agent launch, plus a hard backstop). Under
+  bwrap, `--die-with-parent` takes the pid namespace down with its parent.
+- **OpenRouter credit preflight.** At the start of a pass,
+  `usage.preflight_openrouter` reads the key-info endpoint (only with an
+  `sk-or-` key in `DIRECT_TRIAGE_KEY_ENV`); if `limit` is set and
+  `limit_remaining <= 0` (or `usage >= limit`), the `openrouter` vendor
+  cooldown is recorded up front. No key, an error or an unlimited key do
+  nothing; an account balance spent on an unlimited key is still found from
+  agent output.
+- **Visibility.** Every pass logs one summary line (seen / reviewed /
+  skipped by reason / failed / deferred / blocked, plus list failures and
+  lists that hit `LIST_LIMIT`) and stores it in `logs/health.json`.
+  `health.py` sends rate-limited operator alerts via `NOTIFY_URL` (text is
+  harness-authored: repo/kind/number/counts): an item reached `MAX_RETRIES`;
+  every repo's listing failed; every role is cooling down; `ALERT_FAILED_PASSES`
+  consecutive passes produced only failures. The same alert key is not
+  re-sent within `ALERT_INTERVAL_SECS`. `atlas-watcher status` prints it all.
+- **Concurrency.** `ledger.append` and `reconcile` hold an advisory
+  `flock` (`logs/locks/ledger.lock`); `reconcile` rewrites via temp file +
+  `os.replace`. `pr.process` holds a per-repo `flock` for the clone
+  (CLAUDE.md rule 11): a second process waits `REPO_LOCK_WAIT_SECS` then gets
+  `RepoBusyError` (CLI exit 75; in a scan the item is `skipped:busy`, no
+  ledger row). The ledger file is parsed once per (path, inode, mtime, size).
+  A `failed` row is reclassified as a limit from the item's CURRENT logs only
+  for the item's most recent failed row (the logs describe only the last
+  attempt).
 
 - **Vendor diversity gates the manager.** After the swarm finishes, if the
   perspectives produced real findings on fewer than `MIN_SWARM_VENDORS`
@@ -356,6 +584,40 @@ the repo field is load-bearing.
   never count toward diversity; the manager never counts (it summarizes).
   `agents.json` in the review folder records which agent/vendor produced
   each perspective, merged across resumed runs.
+
+- **PR push debounce.** Authors often push several commits in a row, and
+  each head SHA would get a full swarm. `pr.process` therefore skips a PR
+  (`skipped:debounce`, no ledger row) until the watcher has itself observed
+  the same head SHA for `PR_DEBOUNCE_SECS` (default 1200; 0 disables). Time
+  is the watcher's first sighting, never commit dates (author-controlled).
+  The first-seen map lives in `logs/debounce.json` (`paths.debounce_file()`,
+  ephemeral like the cooldown, not in the audit repo; written atomically; a
+  missing/corrupt file is treated as empty; entries unseen for 3 days are
+  pruned; an unwritable file fails open). One entry per PR, so a new push
+  replaces the old SHA and restarts the clock. Order of gates: terminal
+  ledger state, retries exhausted, retry backoff, then debounce. A SHA that
+  already has a `failed`/`deferred` row is a retry and is never debounced.
+  `atlas-watcher pr <n>` bypasses it (`debounce_push=False`); `scan`/`loop`
+  do not.
+- **Issue triage triggers.** The key stays `comments:<n>` (it names the
+  audit folder), but `issue.process` triages at a new key only if
+  `_trigger_reason` says so, else it returns `skipped:no-trigger` with no
+  ledger row (re-evaluated each pass at the cost of the `gh issue view`
+  already made). Triage runs when: (a) a `failed`/`deferred` row exists at
+  this key (retries are never stranded); (b) the issue never reached a
+  terminal state at any key (`ledger.last_terminal_status`, legacy rows
+  count for the first repo); (c) the newest comment is by the issue's
+  author, is not the bot's, and the bot posted a comment earlier on this
+  issue (the author is answering the clarifier); (d) the newest comment is
+  by the author and the last terminal state was `security_blocked` (no
+  clarifier was ever posted, and the author may have cleaned up the text;
+  third parties never re-open a blocked issue). Never when the newest
+  comment is the bot's. A bot comment is `gh.is_bot_comment`: authored by
+  `gh.current_login()` AND containing the signature (so the operator
+  account's unsigned comments are a human's); `pr.py` uses the same helper
+  for review rounds. **Deliberate trade-off:** if the bot judged an issue
+  clear and never commented, a later author comment does not re-triage it.
+  `atlas-watcher issue <n>` bypasses the rule (`check_trigger=False`).
 
 Backward compat: ledger rows written before the multi-repo migration have
 no `repo` field. They are treated as belonging to the **first** repo in
@@ -432,17 +694,51 @@ Everything tunable lives in `config.env`. Override locally with
 - `MIN_SWARM_VENDORS` — minimum distinct vendors that must produce real
   findings before the manager runs; below it the item is deferred instead
   of posted. Default 2. Set to 1 to restore single-vendor posting.
+- `PERSPECTIVE_GATING` (default true), `GATING_UI_PATHS`,
+  `GATING_DOCS_PATHS` — skip `ux` when no UI-looking file changed; run only
+  evidence + both generics for a docs-only PR. Globs: no slash = basename at
+  any depth, `**` crosses directories, case-insensitive. `docs/**` is not a
+  default docs glob (docs trees hold scripts and manifests).
+- `INCREMENTAL_REVIEW` (default true), `INCREMENTAL_MAX_BYTES` (40000),
+  `INCREMENTAL_MAX_STREAK` (3), `INCREMENTAL_PERSPECTIVES`
+  (`correctness,security,evidence,generic-a`) — incremental re-review of an
+  already-reviewed PR; see "Skipped slots" above.
 - `DCLAUDE_CMD`, `CODEX_CMD`, `CLINE_CMD`, `OPENCODE_CMD` — the agent CLIs.
-  Override if your binary names differ. `dclaude` defaults to
-  `claude --dangerously-skip-permissions --print`; `opencode` defaults to
+  Override if your binary names differ. Commands may use the placeholders
+  `{out_dir}` (the one directory the agent may write) and `{checkout}`,
+  substituted per token at launch in both launch paths. `dclaude` defaults
+  to an explicit tool allowlist (`claude --print --tools
+  Read,Grep,Glob,Write --permission-mode acceptEdits --permission-prompts
+  none --add-dir {checkout} --add-dir {out_dir} --setting-sources user
+  --strict-mcp-config`), never `--dangerously-skip-permissions`; `codex`
+  defaults to `codex exec --sandbox workspace-write --add-dir {out_dir}
+  --ignore-rules --skip-git-repo-check`; `opencode` defaults to
   `opencode run --standalone --model openrouter/openrouter/auto --auto`
   (OpenRouter Auto Router; `--standalone` is what makes the override below
-  take effect).
+  take effect). `DCLAUDE_NOTOOLS_CMD` / `CODEX_NOTOOLS_CMD` (and an
+  AGENT_COMMANDS `notools_command`) are the variants the triage roles use:
+  no tools at all.
 - `OPENCODE_CONFIG_CONTENT` — JSON exported into every agent launch and
-  merged over the operator's opencode config. Default
-  `{"permission":{"task":"deny"}}`: reviewers may not spawn sub-agents,
-  which re-read the whole PR context and were ~30% of opencode tokens.
-  Empty disables the export.
+  merged over the operator's opencode config. Default denies `task`/
+  `subagent` (sub-agents re-read the whole PR; ~30% of opencode tokens) and
+  `bash`/`shell`, `webfetch`, `websearch`, `browser`. Key names were checked
+  against `opencode debug config` (`bash`->`shell`, `task`->`subagent`).
+  `OPENCODE_CONFIG_CONTENT_NOTOOLS` is the triage-role variant (deny `*`).
+  Both also set `agent.build.steps` / `agents.build.steps` (80 for the
+  tools variant, 5 for no-tools): opencode's per-agent cap on agentic
+  iterations, after which it is forced to a text-only reply. Confirmed in
+  opencode's published config schema (`AgentConfig.steps`) and in the v2.0.30
+  binary; both the current (`agents`) and deprecated (`agent`) spellings are
+  set. `opencode run` drives the `build` agent. Empty disables the export.
+- `AGENT_SANDBOX` — `off` (tracked default) or `bwrap`; see "Agent
+  hardening". `AGENT_SANDBOX_BINDS` — extra read-only binds for every
+  sandboxed agent (machine-specific: `config.local.env`).
+- `AGENT_ENV_ALLOWLIST` — variables every agent inherits (PATH, HOME, LANG,
+  TERM, USER, proxies, cert paths...). `AGENT_FIXED_ENV` — JSON of variables
+  set for every agent (default: the two opencode switches that disable
+  project config and `.claude` compat loading).
+- `STRIP_AGENT_CONFIG`, `AGENT_CONFIG_PATHS` — delete these basenames from
+  the PR checkout (default on).
 - `AGENT_COMMANDS` — optional JSON object mapping extra agent names to CLI
   commands, e.g. `{"gemini": "gemini --approval-mode yolo"}`. A value may
   also be an object declaring the vendor behind the command:
@@ -460,15 +756,35 @@ Everything tunable lives in `config.env`. Override locally with
   a second vendor when the paid accounts are paused. A key may also
   shadow a built-in to repoint it. This is how "something else" becomes an
   orchestrator with a config-only change.
-- `AGENT_TIMEOUT_SECS` — per-agent wall-clock cap. Default 1800.
+- `AGENT_TIMEOUT_SECS` — per-agent wall-clock cap. Default 1800 in
+  `config.py`; **the tracked `config.env` sets 5000** (~83 min). Because
+  processing is sequential, one hung swarm then holds the whole pass for that
+  long while cron's `flock -n` skips later passes and other repos wait. The
+  agent gets SIGTERM at the cap and SIGKILL `AGENT_KILL_GRACE_SECS` later
+  (default 30; `timeout -k`).
+- `PRUNE_AFTER_SCAN` (default false) / `PRUNE_DAYS` (default 14) — run
+  `prune` at the end of each non-dry-run `scan`/`loop` pass, before the
+  audit sync (so deletions of already-tracked debris are committed).
 - `POLL_INTERVAL_SECS` — sleep between passes in `loop` mode. Default
-  900 (15 min — matches the recommended cron cadence).
+  900 (15 min — matches the recommended cron cadence) in `config.py`; the
+  tracked `config.env` sets 5000. Unused under cron.
 - `MAX_RETRIES` — attempts per PR/issue key before giving up. Failures
   are appended to the ledger as `failed` rows; the counter resets when
   the key changes. Default 3.
+- `PR_DEBOUNCE_SECS` — seconds a PR head SHA must have been observed
+  unchanged before it is reviewed. Default 1200; 0 disables. See PR push
+  debounce.
 - `RETRY_BACKOFF_BASE_SECS`, `RETRY_BACKOFF_MAX_SECS` — per-item retry
   backoff: after a failure, the next attempt waits
   `base * 2^(failures-1)` seconds (capped). Defaults 900 / 86400.
+- `DEFERRED_BACKOFF_BASE_SECS`, `DEFERRED_BACKOFF_MAX_SECS` — the same
+  exponential backoff for `deferred` rows (counted as consecutive deferrals
+  at one key since the last non-deferred row). Defaults 900 / 7200; the cap
+  is short because a deferral should self-heal when a vendor cooldown lifts.
+  Deferred rows never count toward `MAX_RETRIES`. `retry_ready` /
+  `next_retry_at` take the later of the failed and deferred gates; `scan`'s
+  per-vendor cooldown skip (`_skip_item`) is independent and still applies
+  first, and the backoff gate sits in `pr.process` / `issue.process`.
 - `AGENT_LIMIT_BACKOFF_SECS`, `AGENT_LIMIT_BACKOFF_MAX_SECS` — per-vendor
   cooldown set when an agent reports a rate/session limit. Only the hit
   vendor's agents pause; roles on other vendors keep running. The agent's
@@ -486,7 +802,28 @@ Everything tunable lives in `config.env`. Override locally with
   downgraded to `warn` and recorded as `block_downgraded_to_warn` in
   `security.json`.
 - `SECURITY_TIMEOUT_SECS` — wall-clock cap for the security triage
-  agent. Default 600.
+  request on the **direct** path. Default 600. (The agent-CLI path is
+  capped by `AGENT_TIMEOUT_SECS`.)
+- `DIRECT_TRIAGE` — default **false**. Run security and issue triage as a
+  direct tool-less API call instead of an agent CLI. Needs the key in the
+  harness environment (below); without it the CLI path runs unchanged.
+- `DIRECT_TRIAGE_URL` (default OpenRouter's
+  `https://openrouter.ai/api/v1/chat/completions`; must be https, or http on
+  localhost), `DIRECT_TRIAGE_MODEL` (default `deepseek/deepseek-v4.1-flash`),
+  `DIRECT_TRIAGE_KEY_ENV` (the **name** of the env var holding the key,
+  default `OPENROUTER_API_KEY`; the key itself is never in config and never
+  logged), `DIRECT_TRIAGE_VENDOR` (cooldown key, default `openrouter`).
+  HTTP mapping: 402/429 set a per-vendor cooldown (honoring `Retry-After`)
+  and defer the item; 401/403 fall back to the CLI path; any other failure
+  is an ordinary triage failure (security leans to `warn`; issue triage is
+  recorded `failed`). Redirects are refused. Enable it by exporting the key
+  in the environment of the process that runs the watcher (cron line or
+  shell), setting `DIRECT_TRIAGE=true` in `config.local.env`.
+- `GH_TIMEOUT_SECS` (120), `GIT_TIMEOUT_SECS` (600), `AGENT_KILL_GRACE_SECS`
+  (30), `LIST_LIMIT` (200), `REPO_LOCK_WAIT_SECS` (30), `ALERT_INTERVAL_SECS`
+  (21600), `ALERT_FAILED_PASSES` (3), `STUCK_DEFERRED_COUNT` (10) — see the
+  failover/visibility bullets above.
+- `NOTIFY_URL` — optional ntfy-style endpoint; empty (default) = off.
 - `SECURITY_EXEMPT_REPOS` — comma-separated globs over `owner/name`
   (e.g. `myorg/*`) whose PRs/issues skip security triage entirely: no
   agent, no heuristics, no banner, never blocked. Empty by default, so
@@ -494,12 +831,42 @@ Everything tunable lives in `config.env`. Override locally with
   written for the audit trail, and is ignored (re-assessed) once the
   exemption is lifted. Exempt only repos whose every author you trust, and
   list them in `config.local.env` only (rule 14).
-- `AGENT_INHERIT_API_KEY` — default false. Each generated runner does
-  `unset ANTHROPIC_API_KEY anthropic_key` so agents use their own CLI
-  login. See rule 13 below.
+- `AGENT_INHERIT_API_KEY` — default false. Agents use their own CLI login:
+  `ANTHROPIC_API_KEY`/`anthropic_key` are simply not in any agent's
+  environment (every agent starts under `env -i` + allowlist). True adds
+  those two names to the passthrough of agents whose vendor is `anthropic`
+  only; it never widens the allowlist for other vendors. See rule 13.
+- `AgentCommand` fields (AGENT_COMMANDS entries): `env` (extra variable
+  names this agent may inherit, e.g. its one model credential), `binds` /
+  `binds_rw` (sandbox binds for its install and login state),
+  `notools_command`. Built-in names have defaults in
+  `config.BUILTIN_AGENT_DEFAULTS` (claude and codex login files read-write,
+  `OPENROUTER_API_KEY` for opencode).
 - `SECURITY_TEXT_MAX_BYTES` — cap on bytes of upstream text fed into
   the triage prompt. Default 100_000.
 - `DIFF_CONTEXT_MAX_BYTES` — diff size cap fed into prompts. Default 200_000.
+  The cut is made at a file boundary (or a hunk boundary inside the file
+  that does not fit), never mid-hunk, and the context says how many
+  bytes/files were dropped and that the full tree is at the checkout path.
+- `DIFF_EXCLUDE_PATHS` — comma-separated git glob pathspecs (`**/` matches
+  any depth) whose diff text is left out of the prompt: lockfiles, `*.min.js`,
+  `*.min.css`, `*.map`, snapshots, `node_modules`/`vendor`/`dist`/`.next`.
+  Prompt-only: `diff.patch` in the audit folder stays complete, the "Files
+  changed" list still names those files, and the context lists the omitted
+  ones. It is a cost trim, **not** a security control: the files remain in
+  the checkout and remain attacker-controlled. Empty disables.
+- `USAGE_CAPTURE` — default true. Launch claude, opencode and (swarm/manager
+  only) codex in a structured output mode, unwrap stdout back to plain text
+  before any classifier or parser reads it, and record tokens/cost in the
+  item's `usage.json` and `metadata.json` `ran.usage`. Agents with no known
+  format (grok, cline, custom) record nothing. Parse failures never fail an
+  item. `atlas-watcher costs` totals the result.
+- `USAGE_OPENROUTER` — default true. If the key in `DIRECT_TRIAGE_KEY_ENV`
+  is an OpenRouter key (`sk-or-` prefix), read its cumulative usage from
+  `OPENROUTER_KEY_URL` (default `https://openrouter.ai/api/v1/key`, field
+  `data.usage`) before and after each item and record the dollar delta
+  (`ran.usage.vendor_costs`). Absent key or any error records nothing. The
+  delta overlaps the per-agent costs; `costs` reports it separately.
 
 The full schema lives in `src/atlas_watcher/config.py`. Add new settings
 there (with a default) before referencing them.
@@ -513,20 +880,27 @@ there (with a default) before referencing them.
    the venv directly. Don't bring in poetry, pip-tools, conda, etc.
 2. **Identity invariants are tested in three places** — change all three
    when adding a forbidden term (see "Identity rules" above).
-3. **Don't add new agents lightly.** The swarm size is fixed at 9 by user
-   spec: 7 agents on specific perspectives (security, correctness,
-   architecture, testing, performance, ux, evidence) + 2 running the shared
-   generic prompt. Fallback lists change *which CLI* fills each slot, never
-   how many slots there are. If you change the count, update this file,
-   `swarm.py::PERSPECTIVES`, and add/remove the corresponding
-   `prompts/*.md` together.
+3. **Don't add new agents lightly.** The swarm has nine SLOTS by user spec:
+   7 on specific perspectives (security, correctness, architecture, testing,
+   performance, ux, evidence) + 2 running the shared generic prompt. The
+   operator has explicitly agreed that a slot may be SKIPPED with a marker
+   instead of launching an agent, in exactly two cases: (a) a perspective
+   that does not apply to the PR (`PERSPECTIVE_GATING`) and (b) a re-review
+   of a PR already reviewed at an earlier commit (`INCREMENTAL_REVIEW`).
+   `swarm.PERSPECTIVES` is unchanged and every slot still gets a
+   `perspectives/<name>.md`. Do not add other skip reasons without asking.
+   Fallback lists change *which CLI* fills each slot, never how many slots
+   there are. If you change the slot count, update this file,
+   `swarm.py::PERSPECTIVES`, `config.SLOT_NAMES`, and add/remove the
+   corresponding `prompts/*.md` together.
 4. **Keep specific-perspective prompts strictly scoped.** Cross-cutting
    findings are the synthesizer's job, not any single specialist's. The
    generic reviewers (generic-a, generic-b) are explicitly exempt — they should
    flag anything they find. The **evidence** reviewer is scoped too, but
    to a different axis: it judges *sufficiency of demonstration* (does the
    PR prove it works, proportionate to its size?), not code defects, and
-   emits a 1–10 score the manager folds into the verdict.
+   emits a 1–10 score the manager folds into the verdict. Skipping a slot
+   (rule 3) never widens another specialist's scope to compensate.
 5. **Issue comments must stay short and human-sounding.** The long analysis
    is internal. Resist the urge to "be helpful" by dumping it into the
    comment posted upstream.
@@ -557,7 +931,18 @@ there (with a default) before referencing them.
     git repo). Concurrent reviews on the same repo would race on this
     single working tree, so processing is sequential within a scan; do
     not parallelize across PRs of the same repo without adding a per-repo
-    lock.
+    lock. The clone's `.git/` is agent-writable, so treat it as hostile:
+    `checkout_pr(repo, workdir, n, base, expected_sha)` fetches the exact
+    recorded head SHA (falling back to `pull/<n>/head`, then verifying),
+    checks it out **detached** (no local `pr-<n>` branches; legacy ones are
+    deleted) and asserts `HEAD == expected_sha`. Every git call goes through
+    `git._argv`/`_git`, which pass `-c` overrides for hooks, fsmonitor,
+    sshCommand, pager, ext protocol etc.; `sanitize_git_dir` runs before each
+    checkout and removes non-sample hooks and any `.git/config` key outside a
+    small allowlist, logging each removal. `reset_worktree` uses
+    `clean -qffdx`. Any new git invocation must use these helpers, never a
+    bare `subprocess.run(["git", ...])`. `export_tree` writes a `.git`-free
+    copy of the checked-out commit (not yet used by the agent launch).
 12. **Security triage is a tripwire, not an oracle.** Three rules to
     keep it useful: (a) the model verdict is *one of two signals* —
     don't drop the heuristic checks even if they look redundant, the
@@ -580,13 +965,28 @@ there (with a default) before referencing them.
     the same way: a nonzero model score or heuristic signal on a fallback
     verdict upgrades `proceed` to `warn` (banner), never the reverse, and
     never manufactures a block. The triage agent identity is recorded in
-    `security.json` either way.
+    `security.json` either way. Further rules: the untrusted-text and
+    output markers must keep their per-run nonce (never reintroduce a fixed
+    marker — upstream text could close the block or forge the result);
+    model-authored output must never be able to set a cooldown (triage and
+    manager pass `output_ok` to `run_role`, and a reset time parsed from a
+    successful run is capped at the ordinary backoff ceiling); a failed or
+    unparseable issue triage raises (recorded `failed`), it is never "no
+    comment needed"; and the banner may not assert anything the system
+    cannot know (e.g. that directives "were ignored").
 13. **Never let the harness's own credentials reach the agents.** tmux
     sessions inherit the *tmux server's* environment, not the launching
     process's, so a stale `ANTHROPIC_API_KEY` in a long-lived tmux server
     shadows each CLI's login and 401s the whole swarm — with the harness
-    still reporting "9 agents ran". Both `_write_runner` and `_launch_single`
-    unset it. If you add another agent-launch path, unset it there too.
+    still reporting "9 agents ran". More broadly the harness's env holds a
+    GitHub token, SSH agent, cloud keys... So agents are never started with
+    an inherited environment: `sandbox.wrap` builds `env -i` + allowlist +
+    the agent's declared credential names, and the scrub is the INNERMOST
+    exec (after `bash -lc` profile sourcing and after tmux handed the runner
+    its server's env), so a profile cannot re-export what was removed. Both
+    `_write_runner` and `_launch_single` use `sandbox.wrap`; any new
+    agent-launch path must too, and must give the agent an empty cwd, never
+    the checkout. Keep tests of both paths (tests/test_sandbox.py) green.
 14. **Never name any other repo — anywhere in this repo or its git history.**
     This codebase is public. The only repos that may appear by name are
     `sandialabs/atlas-ui-3` (the default upstream), `garland3/atlas-watcher`
@@ -609,11 +1009,23 @@ there (with a default) before referencing them.
 ## Safety notes
 
 - The watcher checks out arbitrary upstream PR code and runs AI agents over
-  it. Those agents typically run with broad filesystem access (`dclaude`
-  defaults to `--dangerously-skip-permissions`; `opencode` runs with
-  `--auto`). Do **not** add untrusted
-  upstream repos to `REPOS` — every entry there is treated as a
-  trust-equivalent target.
+  it. Do **not** add untrusted upstream repos to `REPOS` — every entry
+  there is treated as a trust-equivalent target. Mitigations (defence in
+  depth, not a guarantee):
+  - **Agent hardening.** Env scrubbed to an allowlist (always); no shell/web
+    tools for reviewers where the CLI can express it (claude: tool
+    allowlist; opencode: permission deny; grok: `--disallowed-tools`;
+    codex: its own `workspace-write`/`read-only` sandbox, but its shell tool
+    cannot be removed); empty-cwd launch plus stripping the checkout's
+    agent-config files; optional bwrap sandbox (`AGENT_SANDBOX=bwrap`:
+    checkout read-only, one writable dir, tmpfs HOME so `~/.ssh`,
+    `~/.config/gh`, the audit repo's `.git` and this repo are unreachable).
+  - **Remaining gap: the network is not restricted.** Plain bwrap cannot
+    limit egress to the model endpoint. An injected agent can still send out
+    whatever it can read: the checkout, its prompt, and the login files bound
+    in for it. Do not describe the sandbox as exfiltration-proof.
+  - Run `uv run atlas-watcher sandbox-check` before flipping the sandbox on;
+    it cannot prove a CLI can still log in and run a model through its binds.
 - The bot posts as whatever GitHub user `gh` is authenticated as. The
   `AGENT-REVIEW-BOT-3` persona is a comment-body signature, **not** a
   separate GitHub account. If you want a real bot account, create one,

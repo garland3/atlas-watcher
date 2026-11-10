@@ -28,7 +28,7 @@ def test_vendor_of_builtins_and_overrides(patch_settings):
 def test_command_of_prefers_agent_commands(patch_settings):
     patch_settings(agent_commands={"dclaude": AgentCommand(command="fake claude")})
     assert agents.command_of("dclaude") == "fake claude"
-    assert agents.command_of("codex") == "codex exec"
+    assert agents.command_of("codex").startswith("codex exec")
 
 
 def test_command_of_unknown_agent_raises(patch_settings):

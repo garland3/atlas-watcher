@@ -33,6 +33,14 @@ DATA_GITIGNORE = """\
 **/perspectives/.*.prompt.md
 *.log
 *.raw.txt
+# Regenerable: the posted body is body + sign_comment(); the .signed copy
+# written by post.py adds nothing the record doesn't already hold.
+*.signed
+# Swarm diversity re-run backups of findings/sentinels.
+*.rerun-bak
+# NOT ignored on purpose: summary.warned.md / comment.warned.md. When a
+# warning banner applied, that file is exactly the text that was posted
+# upstream (summary.md is the banner-less original), so it is record.
 """
 
 README = """\
@@ -85,6 +93,37 @@ def is_initialized() -> bool:
     return (data_root() / ".git").is_dir()
 
 
+def template_patterns() -> list[str]:
+    """The active (non-comment, non-blank) lines of :data:`DATA_GITIGNORE`."""
+    return [ln for ln in DATA_GITIGNORE.splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#")]
+
+
+def update_gitignore() -> bool:
+    """Add template patterns missing from an existing audit ``.gitignore``.
+
+    ``ensure_repo`` only writes the template when there is no ``.gitignore``,
+    so repos created before a pattern existed would never get it. This
+    appends only the missing pattern lines; it never removes or reorders
+    operator-added lines, and is idempotent. Returns True if the file
+    changed. Does nothing if the file does not exist.
+    """
+    path = data_root() / ".gitignore"
+    if not path.is_file():
+        return False
+    text = path.read_text(encoding="utf-8")
+    have = {ln.strip() for ln in text.splitlines()}
+    missing = [p for p in template_patterns() if p not in have]
+    if not missing:
+        return False
+    if text and not text.endswith("\n"):
+        text += "\n"
+    text += "# Added by atlas-watcher (template update)\n" + "\n".join(missing) + "\n"
+    path.write_text(text, encoding="utf-8")
+    log(f"audit: .gitignore gained {len(missing)} pattern(s): {missing}")
+    return True
+
+
 def ensure_repo() -> Path:
     """Create and initialize the audit-record repo if it isn't there yet.
 
@@ -103,6 +142,8 @@ def ensure_repo() -> Path:
     gitignore = root / ".gitignore"
     if not gitignore.is_file():
         gitignore.write_text(DATA_GITIGNORE, encoding="utf-8")
+    else:
+        update_gitignore()
     readme = root / "README.md"
     if not readme.is_file():
         readme.write_text(README, encoding="utf-8")
@@ -123,6 +164,7 @@ def sync(message: str | None = None) -> bool:
             f"run 'atlas-watcher audit-init'; skipping sync")
         return False
 
+    update_gitignore()
     _git("add", "reviews", "ledger")
     diff = _git("diff", "--cached", "--quiet", check=False)
     if diff.returncode == 0:

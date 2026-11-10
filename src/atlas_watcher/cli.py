@@ -11,12 +11,13 @@
 """
 from __future__ import annotations
 
+import json
 import time
 from datetime import UTC, datetime
 
 import typer
 
-from . import agents, audit, cooldown, gh, issue as issue_mod, ledger as ledger_mod, pr as pr_mod
+from . import agents, audit, debounce, health, locks, prune as prune_mod, cooldown, gh, issue as issue_mod, ledger as ledger_mod, pr as pr_mod, sandbox, usage as usage_mod
 from .config import settings
 from .log import log
 from .paths import data_root
@@ -36,9 +37,18 @@ def pr(
                              help="owner/name; defaults to first in REPOS"),
     dry_run: bool = typer.Option(False, "--dry-run",
                                  help="Run the swarm but don't post the comment."),
+    full: bool = typer.Option(False, "--full",
+                              help="Force a full review of the whole PR "
+                                   "(no incremental re-review)."),
 ) -> None:
     """Review one PR."""
-    pr_mod.process(_resolve_repo(repo), number, dry_run=dry_run)
+    # An explicit operator request: no push-settling wait.
+    try:
+        pr_mod.process(_resolve_repo(repo), number, dry_run=dry_run,
+                       debounce_push=False, full=full)
+    except locks.RepoBusyError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(75)
 
 
 @app.command()
@@ -50,7 +60,9 @@ def issue(
                                  help="Triage but don't post the clarifier."),
 ) -> None:
     """Triage one issue."""
-    issue_mod.process(_resolve_repo(repo), number, dry_run=dry_run)
+    # An explicit operator request: skip the trigger rule.
+    issue_mod.process(_resolve_repo(repo), number, dry_run=dry_run,
+                      check_trigger=False)
 
 
 def _item_roles(repo: str, roles: tuple[str, ...]) -> tuple[str, ...]:
@@ -64,38 +76,59 @@ def _item_roles(repo: str, roles: tuple[str, ...]) -> tuple[str, ...]:
     return roles
 
 
-def _scan_repo(repo: str, dry_run: bool) -> None:
+def _scan_repo(repo: str, dry_run: bool,
+               stats: health.PassStats | None = None) -> None:
+    stats = stats if stats is not None else health.PassStats()
+    stats.repos.add(repo)
     log(f"scan: {repo}")
     try:
         prs = gh.list_open_prs(repo)
     except Exception as e:
         log(f"{repo}: list PRs failed: {e!r}")
+        stats.list_failures.append(f"{repo} PRs")
         prs = []
+    if len(prs) >= settings.list_limit:
+        log(f"{repo}: PR list hit LIST_LIMIT={settings.list_limit}; older "
+            f"open PRs may not be seen — raise LIST_LIMIT")
+        stats.truncated.append(f"{repo} PRs")
     for n in prs:
         if _blocked_pass():
+            stats.stopped = "every role cooling down"
             return
+        stats.seen += 1
         if _skip_item(repo, f"PR #{n}",
                       _item_roles(repo, agents.PR_ROLES)):
+            stats.skip("cooldown")
             continue
         try:
-            pr_mod.process(repo, n, dry_run=dry_run)
+            stats.result(pr_mod.process(repo, n, dry_run=dry_run))
         except Exception as e:
+            stats.error(e)
             log(f"{repo} PR #{n} failed: {e!r}")
 
     try:
         issues = gh.list_open_issues(repo)
     except Exception as e:
         log(f"{repo}: list issues failed: {e!r}")
+        stats.list_failures.append(f"{repo} issues")
         issues = []
+    if len(issues) >= settings.list_limit:
+        log(f"{repo}: issue list hit LIST_LIMIT={settings.list_limit}; older "
+            f"open issues may not be seen — raise LIST_LIMIT")
+        stats.truncated.append(f"{repo} issues")
     for n in issues:
         if _blocked_pass():
+            stats.stopped = "every role cooling down"
             return
+        stats.seen += 1
         if _skip_item(repo, f"issue #{n}",
                       _item_roles(repo, agents.ISSUE_ROLES)):
+            stats.skip("cooldown")
             continue
         try:
-            issue_mod.process(repo, n, dry_run=dry_run)
+            stats.result(issue_mod.process(repo, n, dry_run=dry_run))
         except Exception as e:
+            stats.error(e)
             log(f"{repo} issue #{n} failed: {e!r}")
 
 
@@ -122,6 +155,7 @@ def _blocked_pass() -> bool:
              .isoformat(timespec="seconds") if ready else "unknown")
     log(f"no role can run: every role's agents are cooling down — "
         f"stopping this pass (resumes {until})")
+    health.all_cooling(until)
     return True
 
 
@@ -147,21 +181,41 @@ def _skip_item(repo: str, label: str, roles: tuple[str, ...]) -> bool:
     return True
 
 
-def _one_pass(dry_run: bool) -> None:
+def _one_pass(dry_run: bool) -> health.PassStats:
+    stats = health.PassStats()
     agents.refresh_binaries()
+    sandbox.preflight()   # AGENT_SANDBOX=bwrap without bwrap: fail loudly
+    try:
+        if usage_mod.preflight_openrouter():
+            log("OpenRouter key credit limit is spent: vendor paused up front")
+    except Exception as e:  # noqa: BLE001 - a preflight never stops a pass
+        log(f"openrouter preflight skipped: {type(e).__name__}")
     if _blocked_pass():
-        return
-    log(f"scan start: {len(settings.repos)} repo(s) — {settings.repos}")
-    for repo in settings.repos:
-        _scan_repo(repo, dry_run)
-        if _blocked_pass():
-            break
+        stats.stopped = "every role cooling down"
+    else:
+        log(f"scan start: {len(settings.repos)} repo(s) — {settings.repos}")
+        for repo in settings.repos:
+            _scan_repo(repo, dry_run, stats)
+            if _blocked_pass():
+                stats.stopped = "every role cooling down"
+                break
+        if not dry_run:
+            if settings.prune_after_scan:
+                try:
+                    res = prune_mod.prune(settings.prune_days)
+                    log(f"prune: removed {len(res.files)} file(s), "
+                        f"{res.bytes} bytes")
+                except Exception as e:
+                    log(f"prune failed: {e!r}")
+            try:
+                audit.sync()
+            except Exception as e:
+                log(f"audit sync failed: {e!r}")
+    log(stats.line())
     if not dry_run:
-        try:
-            audit.sync()
-        except Exception as e:
-            log(f"audit sync failed: {e!r}")
+        health.record_pass(stats)
     log("scan done")
+    return stats
 
 
 @app.command()
@@ -186,6 +240,68 @@ def loop(
             log(f"pass failed: {e!r}")
         log(f"sleeping {settings.poll_interval_secs}s")
         time.sleep(settings.poll_interval_secs)
+
+
+def _run_check(cmd: str) -> tuple[int, str]:
+    import subprocess
+    p = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True,
+                       timeout=60, check=False)
+    return p.returncode, (p.stdout + p.stderr).strip()
+
+
+@app.command("sandbox-check")
+def sandbox_check() -> None:
+    """Verify the bwrap sandbox for every configured agent (no model calls).
+
+    For each agent runs, inside its sandbox: `<cli> --version`, plus probes
+    that ~/.ssh is unreadable, a read-only checkout cannot be written and the
+    one output directory can. Run this before setting AGENT_SANDBOX=bwrap.
+    """
+    import os
+    import tempfile
+    from pathlib import Path
+
+    try:
+        if not __import__("shutil").which("bwrap"):
+            raise sandbox.SandboxError("bwrap (bubblewrap) is not installed")
+    except sandbox.SandboxError as e:
+        log(str(e))
+        raise typer.Exit(1)
+    names = sorted({a for r in agents.ALL_ROLES
+                    for a in agents.role_candidates(r)})
+    ssh = os.path.expanduser("~/.ssh")
+    rows, failed = [], False
+    with tempfile.TemporaryDirectory(prefix="atlas-sbx-") as tmp:
+        checkout, out = Path(tmp, "checkout"), Path(tmp, "out")
+        checkout.mkdir()
+        out.mkdir()
+        for agent in names:
+            if not agents.binary_path(agent):
+                rows.append((agent, "SKIP", "CLI not installed", "-", "-", "-"))
+                continue
+            def run(argv):
+                return _run_check(sandbox.check_command(
+                    agent, argv, checkout=checkout, out_dir=out))
+            rc, ver = run(["{agent}", "--version"])
+            _, probe = run(["bash", "-c", sandbox.probe_script(
+                ssh, str(checkout), str(out))])
+            ok = (rc == 0 and "SSH=hidden" in probe
+                  and "CHECKOUT=readonly" in probe and "OUT=writable" in probe)
+            failed |= not ok
+            rows.append((
+                agent, "PASS" if ok else "FAIL",
+                (ver.splitlines() or ["(no output)"])[0][:40],
+                "ok" if "SSH=hidden" in probe else "VISIBLE",
+                "ok" if "CHECKOUT=readonly" in probe else "WRITABLE",
+                "ok" if "OUT=writable" in probe else "READONLY"))
+    print(f"{'agent':<12}{'result':<7}{'--version':<42}{'~/.ssh':<9}"
+          f"{'checkout ro':<13}{'out dir rw'}")
+    for r in rows:
+        print(f"{r[0]:<12}{r[1]:<7}{r[2]:<42}{r[3]:<9}{r[4]:<13}{r[5]}")
+    print("\nNOT checked: network (still shared), or that the CLI can log in /"
+          " run a model through its binds.")
+    if failed:
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -219,6 +335,72 @@ def cooldown_cmd(
         typer.echo(f"{vendor}: cooldown until {until} "
                    f"(consecutive={state.get('consecutive')})")
         typer.echo(f"  reason: {state.get('reason')}")
+
+
+def status_lines() -> list[str]:
+    """The text of `atlas-watcher status` (separate for testing)."""
+    out: list[str] = []
+    state = health._load()
+    last = state.get("last_pass")
+    if last:
+        when = (datetime.fromtimestamp(float(last["ts"]), tz=UTC).astimezone()
+                .isoformat(timespec="seconds"))
+        out.append(f"last pass: {when}")
+        out.append(f"  {last.get('line', '')}")
+    else:
+        out.append("last pass: none recorded yet")
+    bad = int(state.get("bad_passes", 0))
+    if bad:
+        out.append(f"  consecutive passes with only failures: {bad}")
+
+    out.append("cooldowns:")
+    cds = cooldown.active_all()
+    for vendor, st in sorted(cds.items()):
+        until = (datetime.fromtimestamp(st["until_ts"], tz=UTC).astimezone()
+                 .isoformat(timespec="seconds"))
+        out.append(f"  {vendor}: until {until} ({st.get('reason')})")
+    if not cds:
+        out.append("  none")
+
+    items = ledger_mod.open_items()
+    for state_name, title in (("exhausted", "exhausted (gave up; new push/"
+                               "comment or ledger edit to retry)"),
+                              ("backoff", "in retry backoff"),
+                              ("deferred", "deferred (waiting on infrastructure)"),
+                              ("retryable", "failed, retryable now")):
+        group = [i for i in items if i["state"] == state_name]
+        out.append(f"{title}: {len(group) or 'none'}")
+        for i in group:
+            out.append(
+                f"  {i['repo']} {i['kind']} #{i['number']} @ "
+                f"{str(i['key'])[:12]}: failures={i['failures']} "
+                f"deferred={i['deferred']}"
+                + (f" retry_at={i['retry_at']}" if i["retry_at"] else "")
+                + (f" last error: {i['error']}" if i["error"] else ""))
+    stuck = [i for i in items if i["stuck"]]
+    out.append(f"stuck (deferred more than {settings.stuck_deferred_count} "
+               f"times in a row): {len(stuck) or 'none'}")
+    for i in stuck:
+        out.append(f"  {i['repo']} {i['kind']} #{i['number']}: "
+                   f"deferred {i['deferred']} times")
+
+    now = debounce._now()
+    waiting = []
+    for k, v in sorted(debounce._load().items()):
+        left = settings.pr_debounce_secs - (now - v["first_seen"])
+        if left > 0:
+            waiting.append(f"  {k} @ {v['sha'][:12]}: {int(left)}s left")
+    out.append(f"debounced PRs (push still settling): {len(waiting) or 'none'}")
+    out.extend(waiting)
+    return out
+
+
+@app.command()
+def status() -> None:
+    """Show the last pass, active cooldowns, items in backoff / exhausted /
+    deferred, debounced PRs and anything stuck."""
+    for line in status_lines():
+        typer.echo(line)
 
 
 @app.command("audit-init")
@@ -259,3 +441,95 @@ def reconcile_ledger() -> None:
     kept, dropped = ledger_mod.reconcile()
     typer.echo(f"kept {kept} rows; dropped {dropped} rows lacking posted.json "
                "or misrecorded agent limits")
+
+
+@app.command()
+def costs(
+    days: int = typer.Option(7, "--days", min=1,
+                             help="Look back this many days."),
+    as_json: bool = typer.Option(False, "--json", help="Print raw JSON."),
+) -> None:
+    """Total the token/cost usage recorded in the audit repo.
+
+    Per-agent usage comes from each item's metadata.json ``ran.usage``
+    (only agents whose CLI reports it). The OpenRouter key delta is a
+    separate, vendor-level figure that overlaps the per-agent costs.
+    """
+    res = usage_mod.collect_costs(days)
+    if as_json:
+        typer.echo(json.dumps(res, indent=2, sort_keys=True))
+        return
+
+    def row(label: str, b: dict) -> str:
+        return (f"  {label:<34} calls={int(b.get('calls', 0)):>4}  "
+                f"in={int(b.get('input_tokens', 0)):>10}  "
+                f"out={int(b.get('output_tokens', 0)):>9}  "
+                f"cache_r={int(b.get('cache_read_tokens', 0)):>10}  "
+                f"${b.get('cost_usd', 0):.4f}")
+
+    typer.echo(f"usage over the last {days} day(s)")
+    typer.echo(row("TOTAL", res["total"]))
+    for dim in ("day", "repo", "role", "agent", "vendor"):
+        typer.echo(f"\nby {dim}")
+        for key, b in sorted(res["groups"][dim].items()):
+            typer.echo(row(key, b))
+    vc = res["vendor_cost_usd"]
+    if vc["day"]:
+        typer.echo(f"\nOpenRouter key spend (vendor-level; overlaps the "
+                   f"above): ${res['vendor_cost_total_usd']:.4f}")
+        for key, v in sorted(vc["day"].items()):
+            typer.echo(f"  {key:<34} ${v:.4f}")
+        for key, v in sorted(vc["repo"].items()):
+            typer.echo(f"  {key:<34} ${v:.4f}")
+
+
+def _human(n: int) -> str:
+    size = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if size < 1024:
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TiB"
+
+
+@app.command()
+def prune(
+    days: int = typer.Option(None, "--days", min=0,
+                             help="Delete debris older than this many days "
+                                  "(default: PRUNE_DAYS, 14)."),
+    dry_run: bool = typer.Option(False, "--dry-run",
+                                 help="Only report counts and bytes."),
+) -> None:
+    """Delete runtime debris from FINISHED review folders.
+
+    Removes transcripts, runners, sentinels, generated prompts, *.raw.txt,
+    *.signed and *.rerun-bak older than --days, but only inside items whose
+    ledger state is terminal (done / security_blocked) and backed by
+    posted.json / blocked.json. Durable record is never touched.
+    """
+    res = prune_mod.prune(settings.prune_days if days is None else days,
+                          dry_run=dry_run)
+    verb = "would remove" if dry_run else "removed"
+    typer.echo(f"{verb} {len(res.files)} file(s), {_human(res.bytes)} "
+               f"across {res.items} finished item(s); "
+               f"skipped {res.skipped_items} unfinished item(s)")
+
+
+@app.command("untrack-ignored")
+def untrack_ignored() -> None:
+    """PRINT `git rm --cached` commands for tracked files that are debris.
+
+    Read-only: lists files already committed to the audit repo that match the
+    ignored debris patterns and prints the commands that would untrack them.
+    It never touches the index or history; run the commands yourself.
+    """
+    if not audit.is_initialized():
+        typer.echo(f"{data_root()} is not a git repo", err=True)
+        raise typer.Exit(1)
+    cmds = prune_mod.untrack_commands(data_root())
+    if not cmds:
+        typer.echo("# no tracked debris files")
+        return
+    typer.echo(f"# {len(cmds)} command(s); review, run them, then commit")
+    for c in cmds:
+        typer.echo(c)

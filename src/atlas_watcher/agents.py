@@ -23,7 +23,10 @@ import subprocess
 import urllib.request
 
 from . import cooldown
-from .config import AGENT_COMMAND_FIELDS, AGENT_VENDORS, settings
+from .config import (
+    AGENT_COMMAND_FIELDS, AGENT_VENDORS, BUILTIN_AGENT_DEFAULTS,
+    INHERIT_API_KEY_VARS, settings,
+)
 
 # Role name -> Settings field holding its ordered candidate list.
 ROLE_FIELDS: dict[str, str] = {
@@ -53,22 +56,43 @@ def role_candidates(role: str) -> list[str]:
     return list(getattr(settings, ROLE_FIELDS[role]))
 
 
-def command_of(agent: str) -> str:
+def command_of(agent: str, tools: bool = True) -> str:
     """Resolve an agent name to its CLI command.
 
     AGENT_COMMANDS wins over the built-ins, so an operator can repoint an
-    existing name or register a new CLI entirely from config.
+    existing name or register a new CLI entirely from config. ``tools=False``
+    asks for the variant used by the triage roles (no tools at all); an agent
+    without one runs its normal command.
     """
     spec = settings.agent_commands.get(agent)
     if spec:
-        return spec.command
+        return (spec.notools_command if not tools and spec.notools_command
+                else spec.command)
     attr = AGENT_COMMAND_FIELDS.get(agent)
     if attr:
+        if not tools:
+            variant = getattr(settings, attr.replace("_cmd", "_notools_cmd"), "")
+            if variant:
+                return variant
         return getattr(settings, attr)
     known = sorted(known_agents())
     raise ValueError(
         f"unknown agent: {agent!r}; built-ins/config: {', '.join(known)}"
     )
+
+
+def launch_spec(agent: str) -> dict[str, list[str]]:
+    """``env`` / ``binds`` / ``binds_rw`` for an agent: its AGENT_COMMANDS
+    entry, falling back per field to the built-in default for that name. With
+    AGENT_INHERIT_API_KEY the vendor's API-key variables join ``env``."""
+    entry = settings.agent_commands.get(agent)
+    default = BUILTIN_AGENT_DEFAULTS.get(agent, {})
+    out = {k: list(getattr(entry, k, None) or default.get(k, []))
+           for k in ("env", "binds", "binds_rw")}
+    out["binds"] += settings.agent_sandbox_binds
+    if settings.agent_inherit_api_key:
+        out["env"] += INHERIT_API_KEY_VARS.get(vendor_of(agent), [])
+    return out
 
 
 def vendor_of(agent: str) -> str:
@@ -86,6 +110,32 @@ def vendor_of(agent: str) -> str:
     # A CLI registered in AGENT_COMMANDS without a vendor statement is its
     # own account: key cooldowns and diversity on the agent name itself.
     return agent
+
+
+@functools.lru_cache(maxsize=None)
+def _resolve_binary(bin0: str) -> str | None:
+    probe = subprocess.run(
+        ["bash", "-lc", f"command -v {shlex.quote(bin0)}"],
+        capture_output=True, text=True, check=False,
+    )
+    lines = probe.stdout.strip().splitlines()
+    path = lines[-1] if probe.returncode == 0 and lines else ""
+    return path if path.startswith("/") else None
+
+
+def binary_path(agent: str) -> str | None:
+    """Absolute path of the agent's executable, resolved the way runners
+    resolve it (``bash -lc``, so a profile-provided PATH counts), or None.
+
+    Launch uses this path so the agent is found even though the environment
+    it starts in is scrubbed (and, under the sandbox, so the exact file can be
+    bound in). Shell functions/aliases do not count: only a real file.
+    """
+    try:
+        bin0 = shlex.split(command_of(agent).strip())[0]
+    except (ValueError, IndexError):
+        return None
+    return _resolve_binary(bin0)
 
 
 @functools.lru_cache(maxsize=None)
@@ -203,6 +253,7 @@ def refresh_binaries() -> None:
     restart. Call once per scan pass.
     """
     binary_available.cache_clear()
+    _resolve_binary.cache_clear()
 
 
 def roles_ready_at(roles: tuple[str, ...] | list[str]) -> float | None:

@@ -262,7 +262,7 @@ def test_wait_round_deadline_synthesizes_timed_out_sentinels(
         sha_dir, patch_settings, monkeypatch):
     # A runner killed before writing its sentinel must not hang the wait
     # loop forever: the deadline synthesizes `timed_out` sentinels.
-    patch_settings(agent_timeout_secs=1)
+    patch_settings(agent_timeout_secs=1, agent_kill_grace_secs=0)
     monkeypatch.setattr(swarm, "_WAIT_GRACE_SECS", 0)
     monkeypatch.setattr(swarm, "_POLL_SECS", 0.01)
     monkeypatch.setattr(swarm, "_session_alive", lambda session: True)
@@ -397,3 +397,109 @@ def test_opencode_missing_provider_credentials_is_an_auth_failure(tmp_path):
     log.write_text("Error: Model unavailable: openrouter/openrouter/auto\n",
                    encoding="utf-8")
     assert swarm._auth_from_logs(log) is True
+
+
+# --- salvage of printed reviews; auth classifier vs review prose ----------
+
+REVIEW = ("## Findings\n" + "\n".join(
+    f"- finding {i}: the handler at src/app.py:{i} lacks a check and can be "
+    f"spammed by unauthorized callers" for i in range(12)) + "\n")
+
+
+def _classify_one(sha_dir, stdout="", stderr="", rc=1, name="security"):
+    pl = _plans(sha_dir)[name]
+    pl.done_path.write_text(f"{rc}\n", encoding="utf-8")
+    pl.findings_path.unlink(missing_ok=True)
+    so, se = pl.attempt_logs("dclaude")
+    so.parent.mkdir(parents=True, exist_ok=True)
+    so.write_text(stdout, encoding="utf-8")
+    se.write_text(stderr, encoding="utf-8")
+    record, seen, excluded, resolved = {}, set(), set(), set()
+    failures = swarm._classify_round([(pl, "dclaude")], record, seen,
+                                     excluded, resolved)
+    return pl, failures, record, excluded, resolved
+
+
+def test_printed_review_is_salvaged_not_stubbed_nor_auth_failover(sha_dir):
+    # Real-world shape: review text mentioning "unauthorized" on stdout,
+    # nonzero exit, no findings file.
+    pl, failures, record, excluded, resolved = _classify_one(
+        sha_dir, stdout=REVIEW)
+    assert failures == 0 and not excluded
+    assert record["security"] == {"agent": "dclaude", "vendor": "anthropic",
+                                  "salvaged": True}
+    assert "security" in resolved
+    assert not swarm._is_stub(pl.findings_path)
+    assert "finding 11" in pl.findings_path.read_text()
+    # resumable: the slot now counts as completed
+    assert swarm._agent_completed(pl.done_path, pl.findings_path)
+    assert swarm.record_vendors(record) == {"anthropic"}
+
+
+def test_error_only_output_is_stubbed_not_salvaged(sha_dir):
+    pl, failures, record, _, _ = _classify_one(
+        sha_dir, stdout="Error: model crashed while thinking\n" * 40)
+    assert swarm._is_stub(pl.findings_path)
+    assert record["security"].get("stub") and "salvaged" not in record["security"]
+
+
+def test_short_output_is_not_salvaged(sha_dir):
+    pl, _, record, _, _ = _classify_one(sha_dir, stdout="No issues found.\n")
+    assert record["security"].get("stub")
+
+
+def test_limit_message_still_wins_over_salvage(sha_dir, cooldown_file):
+    pl, failures, record, excluded, _ = _classify_one(
+        sha_dir, stdout=REVIEW, stderr="ERROR: usage limit reached\n")
+    assert failures == 1 and "dclaude" in excluded and record == {}
+
+
+def test_written_findings_are_never_overwritten_by_salvage(sha_dir):
+    pl = _plans(sha_dir)["security"]
+    pl.done_path.write_text("1\n", encoding="utf-8")
+    pl.findings_path.write_text("## real\nwritten by the agent\n" * 3)
+    so, se = pl.attempt_logs("dclaude")
+    so.parent.mkdir(parents=True, exist_ok=True)
+    so.write_text(REVIEW)
+    se.write_text("")
+    swarm._classify_round([(pl, "dclaude")], {}, set(), set(), set())
+    assert "written by the agent" in pl.findings_path.read_text()
+
+
+def test_review_prose_saying_unauthorized_is_not_an_auth_failure(sha_dir):
+    _, failures, _, excluded, _ = _classify_one(sha_dir, stdout=REVIEW)
+    assert failures == 0 and not excluded
+
+
+@pytest.mark.parametrize("text", [
+    "ERROR: 401 Unauthorized", "Unauthorized", "API Error: 401 Unauthorized",
+    "status: 401 unauthorized", "HTTP 401 - unauthorized request",
+    "Invalid API key · Please run /login", "Authentication failed",
+])
+def test_real_cli_auth_errors_are_still_auth(tmp_path, text):
+    err, out = tmp_path / "e.log", tmp_path / "o.log"
+    err.write_text(text + "\n")
+    out.write_text("")
+    assert swarm._auth_from_logs(err, stdout=(out,)) is True
+    # a CLI that prints its error on stdout as its own line also counts
+    err.write_text("")
+    out.write_text("some progress\n" + text + "\n")
+    if text != "Authentication failed":
+        assert swarm._auth_from_logs(err, stdout=(out,)) is True
+
+
+def test_prose_forms_do_not_trigger_auth(tmp_path):
+    for prose in ("This endpoint can be spammed by unauthorized callers.",
+                  "an error path lets unauthorized users read data",
+                  "The review notes authentication failed tests are missing."):
+        err, out = tmp_path / "e.log", tmp_path / "o.log"
+        err.write_text("")
+        out.write_text(prose + "\n")
+        assert swarm._auth_from_logs(err, stdout=(out,)) is False
+
+
+def test_output_instructions_carry_step_budget_paragraph(tmp_path):
+    text = swarm._output_instructions(tmp_path / "x.md", "security")
+    assert "limited budget of tool steps" in text
+    assert text.index("exit cleanly.") < text.index("limited budget")
+    assert text.count('"steps":150') == 0  # prompt text only

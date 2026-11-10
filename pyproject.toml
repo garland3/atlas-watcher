@@ -20,6 +20,11 @@ atlas-watcher = "atlas_watcher.cli:app"
 requires = ["uv_build>=0.9.26,<0.10.0"]
 build-backend = "uv_build"
 
+# Never collect workdir/: it holds checked-out upstream PR code, and a bare
+# `pytest` would import it.
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
 [dependency-groups]
 dev = [
     "pytest>=8",

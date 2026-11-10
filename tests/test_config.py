@@ -76,3 +76,30 @@ def test_security_exempt_repos_default_empty_and_parse_globs():
     assert s.security_exempt("other/one")
     assert not s.security_exempt("other/two")
     assert _settings(security_exempt_repos="").security_exempt_repos == []
+
+
+def test_claude_md_documented_defaults_match_config_py():
+    """Every CLAUDE.md bullet of the form "- `NAME` ... Default N" (capital D,
+    a bare integer) must agree with the field default in config.py."""
+    import re
+    from pathlib import Path
+
+    from atlas_watcher.config import Settings
+
+    text = (Path(__file__).resolve().parent.parent / "CLAUDE.md").read_text(
+        encoding="utf-8")
+    fields = Settings.model_fields
+    checked = 0
+    for bullet in re.split(r"\n(?=- )", text):
+        m = re.match(r"- `([A-Z][A-Z0-9_]+)`", bullet)
+        d = re.search(r"\bDefault (\d[\d_]*)\b", bullet)
+        if not (m and d) or m.group(1).lower() not in fields:
+            continue
+        default = fields[m.group(1).lower()].default
+        if isinstance(default, bool) or not isinstance(default, int):
+            continue
+        checked += 1
+        assert int(d.group(1).replace("_", "")) == default, (
+            f"CLAUDE.md says {m.group(1)} Default {d.group(1)}; "
+            f"config.py has {default}")
+    assert checked >= 5          # the check is actually looking at something
