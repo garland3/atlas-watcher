@@ -439,6 +439,51 @@ def reconcile() -> tuple[int, int]:
     return len(kept), dropped
 
 
+def clear_failed(repo: str, kind: Kind, number: int, key: str) -> int:
+    """Remove the ``failed`` rows of exactly one (repo, kind, number, key).
+
+    The operator tool behind the UI's "clear failures": with the rows gone the
+    retry budget and backoff reset and the next pass retries the item. Only
+    ``failed`` rows are touched (never ``done``/``deferred``/anything else,
+    never another key or item); legacy rows with no ``repo`` count as the
+    first configured repo, as everywhere in this module. Holds the ledger
+    lock and rewrites atomically (temp file + ``os.replace``), exactly like
+    :func:`reconcile`. Returns the number of rows removed; the file is not
+    rewritten when that is zero.
+    """
+    path = ledger_file()
+    if not path.is_file():
+        return 0
+    default_repo = settings.repos[0] if settings.repos else None
+    removed = 0
+    with locks.ledger_lock():
+        kept: list[str] = []
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                kept.append(line)
+                continue
+            if (isinstance(rec, dict) and rec.get("status") == "failed"
+                    and rec.get("kind") == kind
+                    and rec.get("number") == number
+                    and rec.get("key") == key
+                    and _repo_matches(rec, repo, default_repo)):
+                removed += 1
+                continue
+            kept.append(line)
+        if removed:
+            tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+            tmp.write_text(("\n".join(kept) + "\n") if kept else "",
+                           encoding="utf-8")
+            os.replace(tmp, path)
+            _cache["key"] = None      # the stat key changes anyway; be explicit
+    return removed
+
+
 def _item_key(rec: dict) -> tuple:
     repo = rec.get("repo") or (settings.repos[0] if settings.repos else "")
     return (repo, rec.get("kind"), rec.get("number"), rec.get("key"))

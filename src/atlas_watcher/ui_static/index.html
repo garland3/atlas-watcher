@@ -1,0 +1,485 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="atlas-token" content="__TOKEN__">
+<title>atlas-watcher console</title>
+<style nonce="__NONCE__">
+
+  :root {
+    --bg: #f4f5f7; --panel: #ffffff; --ink: #1c2330; --muted: #5d6778; --line: #dfe3ea;
+    --accent: #2456c9; --ok: #1d7a46; --warn: #a25f00; --bad: #b3261e; --info: #3b5b8c;
+    --ok-bg: #e3f4ea; --warn-bg: #fdf0d8; --bad-bg: #fbe4e2; --info-bg: #e6edf8; --idle-bg: #eceff3;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b; --panel: #1b2029; --ink: #e6e9ef; --muted: #98a2b3; --line: #2c3340;
+      --accent: #7da2f5; --ok: #62c98c; --warn: #e3ab4c; --bad: #f08a82; --info: #9db8e6;
+      --ok-bg: #173324; --warn-bg: #3a2c10; --bad-bg: #40201d; --info-bg: #1d2a40; --idle-bg: #252b36;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+           padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 16px; margin: 0; }
+  .mock { font-size: 11px; padding: 2px 8px; border-radius: 10px; background: var(--warn-bg); color: var(--warn); }
+  .spacer { flex: 1; }
+  .state { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); }
+  nav { display: flex; gap: 2px; padding: 0 20px; background: var(--panel);
+        border-bottom: 1px solid var(--line); overflow-x: auto; }
+  nav button { border: 0; background: none; color: var(--muted); padding: 10px 14px; font: inherit;
+               cursor: pointer; border-bottom: 2px solid transparent; white-space: nowrap; }
+  nav button.on { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+  nav .count { font-size: 11px; background: var(--bad-bg); color: var(--bad); border-radius: 9px; padding: 0 6px; margin-left: 4px; }
+  main { padding: 20px; max-width: 1200px; margin: 0 auto; }
+  section { display: none; } section.on { display: block; }
+  .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); margin-bottom: 18px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
+  .card h3 { margin: 0 0 4px; font-size: 12px; font-weight: 500; color: var(--muted); }
+  .big { font-size: 26px; font-weight: 650; }
+  .sub { color: var(--muted); font-size: 12px; }
+  h2 { font-size: 14px; margin: 22px 0 8px; }
+  .tablewrap { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 12px; font-weight: 500; color: var(--muted); white-space: nowrap; }
+  tr:last-child td { border-bottom: 0; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; white-space: nowrap; }
+  .ok { background: var(--ok-bg); color: var(--ok); } .warn { background: var(--warn-bg); color: var(--warn); }
+  .bad { background: var(--bad-bg); color: var(--bad); } .info { background: var(--info-bg); color: var(--info); }
+  .idle { background: var(--idle-bg); color: var(--muted); }
+  code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .btn { border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 6px;
+         padding: 4px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .btn.danger:hover { border-color: var(--bad); color: var(--bad); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .filters { margin-bottom: 10px; }
+  .filters select, .filters input, .form input, .form select {
+    font: inherit; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px;
+    background: var(--panel); color: var(--ink); }
+  .timeline { display: flex; gap: 3px; align-items: flex-end; height: 54px; }
+  .timeline i { flex: 1; min-width: 4px; border-radius: 2px 2px 0 0; background: var(--ok); opacity: .75; }
+  .timeline i.w { background: var(--warn); } .timeline i.b { background: var(--bad); } .timeline i.z { background: var(--line); }
+  .bar { height: 8px; border-radius: 4px; background: var(--idle-bg); overflow: hidden; min-width: 90px; }
+  .bar b { display: block; height: 100%; background: var(--accent); }
+  .form { display: grid; grid-template-columns: minmax(180px, 280px) 1fr; gap: 10px 18px; align-items: center; }
+  .form .hint { grid-column: 2; margin-top: -8px; }
+  .locked { opacity: .6; }
+  .two { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+  pre { margin: 0; padding: 12px; background: var(--idle-bg); border-radius: 6px; overflow-x: auto;
+        font: 12px/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; }
+  #toast { position: fixed; right: 20px; bottom: 20px; background: var(--ink); color: var(--bg);
+           padding: 10px 14px; border-radius: 8px; max-width: 420px; display: none; font-size: 13px; }
+  @media (max-width: 600px) { main { padding: 14px; } .form { grid-template-columns: 1fr; } .form .hint { grid-column: 1; } }
+  .hidden { display: none; }
+  .pager { margin-top: 10px; justify-content: space-between; }
+  .btn[disabled] { opacity: .5; cursor: not-allowed; }
+  .btn[disabled]:hover { border-color: var(--line); color: var(--ink); }
+  .err { color: var(--bad); }
+  td pre { max-height: 360px; overflow: auto; }
+  .clip { max-width: 360px; overflow-wrap: anywhere; }
+  .kv td:first-child { color: var(--muted); white-space: nowrap; width: 1%; }
+  .mono { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .bigtext { font-size: 18px; font-weight: 650; }
+  .timeline i { position: relative; }
+  .chip { display: inline-block; margin: 0 4px 2px 0; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>atlas-watcher</h1>
+  <span class="mock" title="One action only: clear failures for an item.">read-only</span>
+  <span class="spacer"></span>
+  <span class="state"><span class="dot" id="hdot"></span><span id="hstate">loading...</span></span>
+  <button class="btn" id="refresh">Refresh</button>
+</header>
+
+<nav id="nav">
+  <button class="on" data-tab="overview">Overview</button>
+  <button data-tab="items">Items <span class="count hidden" id="c-items"></span></button>
+  <button data-tab="review">Review detail</button>
+  <button data-tab="vendors">Vendors</button>
+  <button data-tab="costs">Costs</button>
+  <button data-tab="security">Security queue <span class="count hidden" id="c-sec"></span></button>
+  <button data-tab="settings">Settings</button>
+</nav>
+
+<main>
+<section id="overview" class="on"></section>
+
+<section id="items">
+  <div class="row filters">
+    <select id="f-repo"><option value="">All repos</option></select>
+    <select id="f-status"><option value="">All statuses</option></select>
+    <select id="f-kind"><option value="">PRs and issues</option><option value="pr">PRs</option><option value="issue">Issues</option></select>
+    <input id="f-q" placeholder="Number or key prefix">
+  </div>
+  <div class="tablewrap"><table id="items-table"></table></div>
+  <div class="row pager"><span class="sub" id="items-info"></span>
+    <span class="row"><button class="btn" id="prev">Previous</button><button class="btn" id="next">Next</button></span></div>
+</section>
+
+<section id="review"><p class="sub">Pick an item on the Items, Overview or Security tab and press Open.</p></section>
+<section id="vendors"></section>
+
+<section id="costs">
+  <div class="row filters"><button class="btn" data-days="1">24 hours</button><button class="btn" data-days="7">7 days</button><button class="btn" data-days="30">30 days</button></div>
+  <div id="costs-body"></div>
+</section>
+
+<section id="security"></section>
+
+<section id="settings">
+  <p class="sub">Resolved settings, read-only. Values of anything named like a key, token, secret, password or credential are never shown. Edit <code>config.local.env</code> on the machine to change them.</p>
+  <div class="row filters"><input id="s-q" placeholder="Filter by name"></div>
+  <div class="tablewrap"><table id="settings-table"></table></div>
+  <p class="sub" id="settings-foot"></p>
+</section>
+</main>
+<div id="toast"></div>
+
+<script nonce="__NONCE__">
+"use strict";
+const TOKEN = document.querySelector('meta[name="atlas-token"]').content;
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+
+// Every piece of data goes in via textContent / createTextNode, never innerHTML.
+function h(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') e.className = v;
+    else if (k === 'text') e.textContent = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (v === true) e.setAttribute(k, '');
+    else e.setAttribute(k, String(v));
+  }
+  for (const c of kids.flat(Infinity)) {
+    if (c == null || c === false) continue;
+    e.append(c.nodeType ? c : document.createTextNode(String(c)));
+  }
+  return e;
+}
+const clear = el => { while (el.firstChild) el.removeChild(el.firstChild); return el; };
+const fmtTime = iso => { if (!iso) return '-'; const d = new Date(iso); return isNaN(d) ? String(iso) : d.toLocaleString(); };
+const money = n => '$' + (Number(n) || 0).toFixed(4);
+const num = n => Math.round(Number(n) || 0).toLocaleString();
+const pill = (text, cls) => h('span', { class: 'pill ' + cls, text });
+const STATUS_CLASS = { done: 'ok', failed: 'bad', exhausted: 'bad', deferred: 'warn',
+  backoff: 'info', retryable: 'warn', security_blocked: 'bad' };
+const statusPill = s => pill(s || '-', STATUS_CLASS[s] || 'idle');
+function th(...labels) { return h('tr', {}, labels.map(l => h('th', { class: l.startsWith('#') ? 'num' : '', text: l.replace(/^#/, '') }))); }
+const wrap = (...kids) => h('div', { class: 'tablewrap' }, ...kids);
+
+let toastTimer;
+function toast(msg) {
+  const t = $('#toast'); t.textContent = msg; t.style.display = 'block';
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.style.display = 'none'; }, 4500);
+}
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  let body = null;
+  try { body = await r.json(); } catch (e) { /* not JSON */ }
+  if (!r.ok) throw new Error((body && body.error) || ('HTTP ' + r.status));
+  return body;
+}
+
+// ---- tabs
+const loaded = {};
+function show(id) {
+  $$('section').forEach(s => s.classList.toggle('on', s.id === id));
+  $$('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === id));
+  if (!loaded[id] && LOADERS[id]) { loaded[id] = true; LOADERS[id](); }
+}
+$('#nav').addEventListener('click', e => { const b = e.target.closest('button'); if (b) show(b.dataset.tab); });
+$('#refresh').addEventListener('click', () => { Object.keys(loaded).forEach(k => delete loaded[k]); const on = $('#nav .on').dataset.tab; show(on); loadBadges(); });
+
+function failBox(el, e) { clear(el).append(h('p', { class: 'err', text: 'Could not load: ' + e.message })); }
+
+// ---- clear failures (the one mutating action)
+async function clearFailures(it, then) {
+  if (!confirm('Remove the failed ledger rows for ' + it.kind + ' #' + it.number + ' in ' + it.repo +
+      ' at ' + it.key_short + '?\nThe watcher will retry it on its next pass.')) return;
+  try {
+    const r = await api('/api/clear-failures', { method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Atlas-UI-Token': TOKEN },
+      body: JSON.stringify({ repo: it.repo, kind: it.kind, number: it.number, key: it.key }) });
+    toast('Removed ' + r.removed + ' failed row(s).');
+    Object.keys(loaded).forEach(k => delete loaded[k]);
+    then(); loadBadges();
+  } catch (e) { toast('Clear failed: ' + e.message); }
+}
+const clearBtn = (it, then) => it.can_clear
+  ? h('button', { class: 'btn danger', text: 'Clear failures', title: 'Remove this item\'s failed ledger rows so the next pass retries it',
+      onclick: () => clearFailures(it, then) }) : null;
+const openBtn = it => h('button', { class: 'btn', text: 'Open', onclick: () => openReview(it) });
+const itemLabel = it => h('span', {}, it.repo + ' ', h('b', { text: (it.kind === 'pr' ? 'PR #' : 'issue #') + it.number }));
+
+// ---- overview
+async function loadOverview() {
+  const el = $('#overview');
+  let d; try { d = await api('/api/overview'); } catch (e) { return failBox(el, e); }
+  clear(el);
+  const lp = d.last_pass;
+  $('#hdot').className = 'dot';
+  $('#hstate').textContent = lp ? ('Last pass ' + fmtTime(lp.iso)) : 'No pass recorded yet';
+  const c24 = d.counts['24h'], c7 = d.counts['7d'], os = d.open_summary;
+  const card = (title, big, sub, cls) => h('div', { class: 'card' }, h('h3', { text: title }),
+    h('div', { class: 'big' + (cls ? ' ' + cls : ''), text: big }), h('div', { class: 'sub', text: sub }));
+  el.append(h('div', { class: 'grid' },
+    card('Reviews posted (24h)', c24.done, c24.incremental + ' incremental - 7d: ' + c7.done),
+    card('Failed (24h)', c24.failed, '7d: ' + c7.failed, c24.failed ? 'err' : ''),
+    card('Deferred (24h)', c24.deferred, '7d: ' + c7.deferred),
+    card('Security blocked (24h)', c24.security_blocked, '7d: ' + c7.security_blocked),
+    card('Needs attention', os.exhausted + os.stuck, os.exhausted + ' retries exhausted - ' + os.stuck + ' stuck deferred', (os.exhausted + os.stuck) ? 'err' : ''),
+    card('Waiting (normal)', os.backoff + os.deferred + os.retryable + d.debounced.length + d.cooldowns.length,
+      d.debounced.length + ' debounce - ' + os.backoff + ' backoff - ' + os.deferred + ' deferred - ' + d.cooldowns.length + ' cooldown')));
+
+  const tl = h('div', { class: 'timeline' });
+  const maxv = Math.max(1, ...d.hourly.map(x => x.done + x.failed + x.deferred + x.security_blocked));
+  for (const x of d.hourly) {
+    const total = x.done + x.failed + x.deferred + x.security_blocked;
+    const i = h('i', { class: total === 0 ? 'z' : x.failed ? 'b' : x.deferred ? 'w' : '',
+      title: fmtTime(x.hour) + ': ' + x.done + ' done, ' + x.failed + ' failed, ' + x.deferred + ' deferred, ' + x.security_blocked + ' blocked' });
+    i.style.height = Math.max(6, Math.round(100 * total / maxv)) + '%';
+    tl.append(i);
+  }
+  el.append(h('div', { class: 'card' }, h('h3', { text: 'Ledger activity, last 24 hours (one bar per hour)' }), tl,
+    h('div', { class: 'sub', text: 'green = clean - amber = deferrals - red = failures - grey = nothing recorded' })));
+
+  el.append(h('h2', { text: 'Needs attention and waiting' }));
+  if (!d.open_items.length) el.append(h('p', { class: 'sub', text: 'No failed or deferred items.' }));
+  else {
+    const t = h('table', {}, th('Item', 'State', 'Failures', 'Last error', 'Retry at', ''));
+    for (const it of d.open_items) t.append(h('tr', {},
+      h('td', {}, itemLabel(it), h('div', { class: 'sub mono', text: it.key_short })),
+      h('td', {}, statusPill(it.state), it.stuck ? [' ', pill('stuck', 'warn')] : null),
+      h('td', { text: it.failures + (it.deferred ? ' / deferred ' + it.deferred : '') }),
+      h('td', { class: 'clip', text: it.error || '-' }),
+      h('td', { text: it.retry_at ? fmtTime(it.retry_at) : '-' }),
+      h('td', { class: 'row' }, clearBtn(it, loadOverview), openBtn(it))));
+    el.append(wrap(t));
+  }
+  el.append(h('h2', { text: 'Cooldowns' }));
+  if (!d.cooldowns.length) el.append(h('p', { class: 'sub', text: 'No active vendor cooldown.' }));
+  else { const t = h('table', {}, th('Vendor', 'Until', 'Reason'));
+    for (const c of d.cooldowns) t.append(h('tr', {}, h('td', {}, h('b', { text: c.vendor })), h('td', { text: fmtTime(c.until) }), h('td', { class: 'clip', text: c.reason })));
+    el.append(wrap(t)); }
+  el.append(h('h2', { text: 'Debounced PRs (push still settling)' }));
+  if (!d.debounced.length) el.append(h('p', { class: 'sub', text: 'None.' }));
+  else { const t = h('table', {}, th('PR', 'Head', '#Seconds left'));
+    for (const x of d.debounced) t.append(h('tr', {}, h('td', { text: x.pr }), h('td', { class: 'mono', text: x.sha }), h('td', { class: 'num', text: x.seconds_left })));
+    el.append(wrap(t)); }
+  el.append(h('h2', { text: 'Last pass' }),
+    h('div', { class: 'card' }, h('code', { text: lp ? lp.line : 'none recorded yet' })),
+    h('p', { class: 'sub', text: d.watched_repos.length + ' watched repo(s) - ' + d.ledger_rows + ' ledger rows' +
+      (d.bad_passes ? ' - ' + d.bad_passes + ' consecutive pass(es) with only failures' : '') }));
+}
+
+// ---- items
+const itemsState = { offset: 0, limit: 50, filled: false };
+async function loadItems() {
+  const el = $('#items-table');
+  const p = new URLSearchParams({ limit: itemsState.limit, offset: itemsState.offset });
+  for (const [k, id] of [['repo', 'f-repo'], ['status', 'f-status'], ['kind', 'f-kind'], ['q', 'f-q']]) {
+    const v = $('#' + id).value.trim(); if (v) p.set(k, v);
+  }
+  let d; try { d = await api('/api/items?' + p); } catch (e) { return toast('Could not load items: ' + e.message); }
+  if (!itemsState.filled) {
+    itemsState.filled = true;
+    for (const r of d.repos) $('#f-repo').append(h('option', { value: r, text: r }));
+    for (const s of d.statuses) $('#f-status').append(h('option', { value: s, text: s }));
+  }
+  clear(el).append(th('Item', 'Status', 'When', 'Mode', 'Vendors', 'Last error', ''));
+  for (const it of d.items) el.append(h('tr', {},
+    h('td', {}, itemLabel(it), h('div', { class: 'sub mono', text: it.key_short })),
+    h('td', {}, statusPill(it.status), it.state && it.state !== it.status ? [' ', statusPill(it.state)] : null),
+    h('td', { text: fmtTime(it.ts) }), h('td', { text: it.mode || '-' }),
+    h('td', {}, it.vendors.map(v => h('span', { class: 'pill idle chip', text: v }))),
+    h('td', { class: 'clip', text: it.error || '-' }),
+    h('td', { class: 'row' }, clearBtn(it, loadItems), openBtn(it))));
+  if (!d.items.length) el.append(h('tr', {}, h('td', { colspan: 7, class: 'sub', text: 'No items.' })));
+  const from = d.total ? d.offset + 1 : 0, to = Math.min(d.total, d.offset + d.items.length);
+  $('#items-info').textContent = from + '-' + to + ' of ' + d.total;
+  $('#prev').disabled = d.offset <= 0; $('#next').disabled = d.offset + d.limit >= d.total;
+}
+for (const id of ['f-repo', 'f-status', 'f-kind']) $('#' + id).addEventListener('change', () => { itemsState.offset = 0; loadItems(); });
+$('#f-q').addEventListener('input', () => { clearTimeout($('#f-q')._t); $('#f-q')._t = setTimeout(() => { itemsState.offset = 0; loadItems(); }, 250); });
+$('#prev').addEventListener('click', () => { itemsState.offset = Math.max(0, itemsState.offset - itemsState.limit); loadItems(); });
+$('#next').addEventListener('click', () => { itemsState.offset += itemsState.limit; loadItems(); });
+
+// ---- review detail
+async function openReview(it) {
+  show('review');
+  const el = clear($('#review'));
+  el.append(h('p', { class: 'sub', text: 'Loading...' }));
+  const p = new URLSearchParams({ repo: it.repo, kind: it.kind, number: it.number, key: it.key });
+  let d; try { d = await api('/api/review?' + p); } catch (e) { return failBox(el, e); }
+  clear(el);
+  const head = h('div', { class: 'row head' },
+    h('div', {}, h('b', { text: d.repo + ' ' + (d.kind === 'pr' ? 'PR #' : 'issue #') + d.number }), ' - ', h('code', { text: d.key })),
+    h('div', { class: 'row' }, d.posted && d.posted.url
+      ? [h('a', { href: d.posted.url, target: '_blank', rel: 'noopener noreferrer', text: 'Posted comment on GitHub' })] : null));
+  head.style.justifyContent = 'space-between';
+  el.append(head);
+  if (!d.exists) el.append(h('p', { class: 'sub', text: 'No review folder on disk for this key (it may have failed before writing anything, or been pruned).' }));
+  const sec = d.security, plan = d.plan;
+  const card = (t, big, sub) => h('div', { class: 'card' }, h('h3', { text: t }), h('div', { class: 'bigtext', text: big }), h('div', { class: 'sub', text: sub }));
+  const tot = d.usage && d.usage.totals ? d.usage.totals : {};
+  const g = h('div', { class: 'grid' },
+    card('Verdict', d.verdict || (d.kind === 'issue' ? (d.comment ? 'Clarifier posted' : '-') : '-'), d.posted ? (d.posted.dry_run ? 'dry run, not posted' : 'posted') : 'not posted'),
+    card('Mode', plan && plan.mode ? String(plan.mode) : '-', plan && plan.base_sha ? 'base ' + String(plan.base_sha).slice(0, 12) : ''),
+    card('Security triage', sec ? sec.decision : '-', sec ? 'risk ' + sec.risk + ' - score ' + sec.score + (sec.exempt ? ' - exempt' : '') : 'no security.json'),
+    card('Cost', tot.cost_usd != null ? money(tot.cost_usd) : '-', tot.input_tokens != null ? num(tot.input_tokens) + ' in / ' + num(tot.output_tokens) + ' out' : 'no usage recorded'));
+  el.append(g);
+  const left = h('div', {}), right = h('div', {});
+  left.append(h('h2', { text: 'Slots' }));
+  if (!d.agents.length) left.append(h('p', { class: 'sub', text: 'No agents.json for this item.' }));
+  else { const t = h('table', {}, th('Slot', 'Agent', 'Vendor', 'Result'));
+    for (const a of d.agents) t.append(h('tr', {}, h('td', { text: a.slot }), h('td', { text: a.agent || '-' }), h('td', { text: a.vendor || '-' }),
+      h('td', {}, a.skipped ? pill('skipped', 'idle') : a.stub ? pill('stub (no findings)', 'bad') : pill('findings', 'ok'), a.salvaged ? [' ', pill('salvaged', 'warn')] : null,
+        a.reason ? h('div', { class: 'sub clip', text: a.reason }) : null)));
+    left.append(wrap(t)); }
+  if (plan) { left.append(h('h2', { text: 'Review plan' }), h('pre', { text: JSON.stringify(plan, null, 2) })); }
+  if (d.usage && d.usage.entries && d.usage.entries.length) {
+    const t = h('table', {}, th('Role', 'Agent', '#In', '#Out', '#Cost'));
+    for (const e of d.usage.entries) t.append(h('tr', {}, h('td', { text: String(e.role || '-') }), h('td', { text: String(e.agent || '-') }),
+      h('td', { class: 'num', text: num(e.input_tokens) }), h('td', { class: 'num', text: num(e.output_tokens) }), h('td', { class: 'num', text: e.cost_usd != null ? money(e.cost_usd) : '-' })));
+    left.append(h('h2', { text: 'Usage' }), wrap(t));
+  }
+  if (sec && (sec.signals.length || sec.categories.length)) left.append(h('h2', { text: 'Security signals' }),
+    h('p', {}, sec.signals.concat(sec.categories).map(s => h('span', { class: 'pill warn chip', text: s }))));
+  right.append(h('h2', { text: d.kind === 'pr' ? 'Posted summary' : 'Posted comment' }));
+  const text = d.summary || d.comment;
+  right.append(text ? h('pre', { text }) : h('p', { class: 'sub', text: 'Nothing recorded (no summary.md / comment.md).' }));
+  if (d.security_md) right.append(h('h2', { text: 'Security triage' }), h('pre', { text: d.security_md }));
+  if (d.history.length) { const t = h('table', {}, th('Key', 'When', 'Status', 'Mode'));
+    for (const r of d.history.slice().reverse()) t.append(h('tr', {}, h('td', { class: 'mono', text: r.key.slice(0, 20) }), h('td', { text: fmtTime(r.ts) }), h('td', {}, statusPill(r.status)), h('td', { text: r.mode || '-' })));
+    right.append(h('h2', { text: 'Ledger history for this item' }), wrap(t)); }
+  el.append(h('div', { class: 'two' }, left, right));
+}
+
+// ---- vendors
+async function loadVendors() {
+  const el = $('#vendors');
+  let d; try { d = await api('/api/vendors'); } catch (e) { return failBox(el, e); }
+  clear(el);
+  const t = h('table', {}, th('Vendor', 'State', 'Detail', 'Used by roles'));
+  for (const v of d.vendors) t.append(h('tr', {}, h('td', {}, h('b', { text: v.vendor })),
+    h('td', {}, v.cooling ? pill('cooling', 'warn') : pill('no cooldown', 'ok')),
+    h('td', { class: 'clip', text: v.cooling ? ('until ' + fmtTime(v.until) + ' - ' + v.reason) : '-' }),
+    h('td', { text: v.roles.join(', ') || '-' })));
+  el.append(wrap(t), h('h2', { text: 'Role fallback lists' }));
+  const r = h('table', {}, th('Role', 'Candidates (in order)', 'Will run on'));
+  for (const x of d.roles) r.append(h('tr', {}, h('td', { text: x.role }),
+    h('td', {}, x.candidates.map((c, i) => h('span', { class: 'chip' }, i ? ' > ' : '', c.cooling ? h('s', { text: c.agent, title: 'vendor ' + c.vendor + ' is cooling down' }) : h('span', { text: c.agent, title: 'vendor ' + c.vendor })))),
+    h('td', {}, x.will_run_on ? pill(x.will_run_on, 'ok') : pill('none available', 'bad'))));
+  el.append(wrap(r), h('p', { class: 'sub', text: d.note + '. Cooldowns clear on their own; this page cannot clear them.' }));
+}
+
+// ---- costs
+let costDays = 7;
+async function loadCosts() {
+  const el = clear($('#costs-body'));
+  let d; try { d = await api('/api/costs?days=' + costDays); } catch (e) { return failBox(el, e); }
+  $$('#costs [data-days]').forEach(b => b.classList.toggle('danger', Number(b.dataset.days) === costDays));
+  const tot = d.total || {};
+  const card = (t, big, sub) => h('div', { class: 'card' }, h('h3', { text: t }), h('div', { class: 'big', text: big }), h('div', { class: 'sub', text: sub }));
+  el.append(h('div', { class: 'grid' },
+    card('Recorded spend', money(tot.cost_usd), 'last ' + d.days + ' day(s), agents that report cost'),
+    card('Agent calls', num(tot.calls), 'recorded runs'),
+    card('Tokens in / out', num(tot.input_tokens) + ' / ' + num(tot.output_tokens), 'cache read ' + num(tot.cache_read_tokens)),
+    card('OpenRouter key delta', money(d.vendor_cost_total_usd), 'vendor-level; overlaps the above')));
+  const days = Object.entries(d.groups.day).sort();
+  const tl = h('div', { class: 'timeline' });
+  const maxc = Math.max(1e-9, ...days.map(([, b]) => b.cost_usd || 0));
+  for (const [day, b] of days) { const i = h('i', { title: day + ': ' + money(b.cost_usd) }); i.style.height = Math.max(6, Math.round(100 * (b.cost_usd || 0) / maxc)) + '%'; tl.append(i); }
+  tl.style.height = '90px';
+  el.append(h('div', { class: 'card' }, h('h3', { text: 'Daily spend' }), days.length ? tl : h('p', { class: 'sub', text: 'No usage recorded in this window.' })));
+  const two = h('div', { class: 'two' });
+  for (const [dim, title] of [['role', 'By role'], ['agent', 'By agent'], ['vendor', 'By vendor'], ['repo', 'By repo']]) {
+    const rows = Object.entries(d.groups[dim]).sort((a, b) => (b[1].cost_usd || 0) - (a[1].cost_usd || 0));
+    const t = h('table', {}, th(dim, '#Runs', '#Cost', 'Share'));
+    for (const [k, b] of rows) { const bar = h('b', {}); bar.style.width = Math.round(100 * (b.cost_usd || 0) / (tot.cost_usd || 1)) + '%';
+      t.append(h('tr', {}, h('td', { text: k }), h('td', { class: 'num', text: num(b.calls) }), h('td', { class: 'num', text: money(b.cost_usd) }), h('td', {}, h('div', { class: 'bar' }, bar)))); }
+    two.append(h('div', {}, h('h2', { text: title }), rows.length ? wrap(t) : h('p', { class: 'sub', text: 'None.' })));
+  }
+  el.append(two);
+}
+$$('#costs [data-days]').forEach(b => b.addEventListener('click', () => { costDays = Number(b.dataset.days); loadCosts(); }));
+
+// ---- security queue
+async function loadSecurity() {
+  const el = $('#security');
+  let d; try { d = await api('/api/security'); } catch (e) { return failBox(el, e); }
+  clear(el);
+  el.append(h('p', { class: 'sub', text: 'Blocked items are never reviewed and nothing is posted. Triage text is shown as plain text only. Releasing or confirming a block is not available here.' }));
+  const row = (x, t) => {
+    const s = x.security;
+    const detail = h('tr', { class: 'hidden' }, h('td', { colspan: 5 }, h('pre', { text: x.text || 'No security.md for this item.' })));
+    t.append(h('tr', {}, h('td', {}, itemLabel(x), h('div', { class: 'sub mono', text: x.key.slice(0, 12) })),
+      h('td', {}, s ? pill(s.risk + ' - ' + s.score, s.decision === 'block' ? 'bad' : 'warn') : '-'),
+      h('td', { class: 'clip', text: s ? s.signals.concat(s.categories).join(', ') || '-' : '-' }),
+      h('td', { text: fmtTime(x.ts) }),
+      h('td', { class: 'row' }, h('button', { class: 'btn', text: 'View text', onclick: () => detail.classList.toggle('hidden') }), openBtn(x))), detail);
+  };
+  const mk = (rows) => { const t = h('table', {}, th('Item', 'Risk', 'Signals', 'When', '')); rows.forEach(r => row(r, t)); return wrap(t); };
+  el.append(h('h2', { text: 'Blocked' }), d.blocked.length ? mk(d.blocked) : h('p', { class: 'sub', text: 'Nothing blocked.' }));
+  el.append(h('h2', { text: 'Warned in the last 7 days (reviewed, banner added)' }), d.warned.length ? mk(d.warned) : h('p', { class: 'sub', text: 'None.' }));
+  const c = $('#c-sec'); c.textContent = d.blocked.length; c.classList.toggle('hidden', !d.blocked.length);
+}
+
+// ---- settings
+let settingsData = null;
+function renderSettings() {
+  const q = $('#s-q').value.trim().toLowerCase();
+  const t = clear($('#settings-table'));
+  t.append(th('Setting', 'Value'));
+  for (const [k, v] of Object.entries(settingsData.settings)) {
+    if (q && !k.toLowerCase().includes(q)) continue;
+    t.append(h('tr', {}, h('td', {}, h('code', { text: k.toUpperCase() })), h('td', { class: 'clip' }, h('code', { text: typeof v === 'string' ? v : JSON.stringify(v) }))));
+  }
+}
+async function loadSettings() {
+  try { settingsData = await api('/api/settings'); } catch (e) { return toast('Could not load settings: ' + e.message); }
+  renderSettings();
+  $('#settings-foot').textContent = 'Audit record root: ' + settingsData.audit_root + (settingsData.audit_initialized ? '' : ' (not a git repo)');
+}
+$('#s-q').addEventListener('input', () => { if (settingsData) renderSettings(); });
+
+// ---- badges / boot
+async function loadBadges() {
+  try {
+    const o = await api('/api/overview');
+    const n = o.open_summary.exhausted + o.open_summary.stuck;
+    const c = $('#c-items'); c.textContent = n; c.classList.toggle('hidden', !n);
+    const lp = o.last_pass;
+    $('#hstate').textContent = lp ? ('Last pass ' + fmtTime(lp.iso)) : 'No pass recorded yet';
+  } catch (e) { $('#hstate').textContent = 'server unreachable'; }
+  try { const s = await api('/api/security'); const c = $('#c-sec'); c.textContent = s.blocked.length; c.classList.toggle('hidden', !s.blocked.length); } catch (e) { /* badge only */ }
+}
+const LOADERS = { overview: loadOverview, items: loadItems, vendors: loadVendors, costs: loadCosts, security: loadSecurity, settings: loadSettings };
+loadBadges();
+// Honor #<tab> on load (the MCP dashboard link uses it); default overview.
+{
+  const want = decodeURIComponent(location.hash.slice(1));
+  const known = $$('#nav button').some(b => b.dataset.tab === want);
+  if (known && want !== 'overview') show(want); else { loaded.overview = true; loadOverview(); }
+}
+window.addEventListener('hashchange', () => {
+  const want = decodeURIComponent(location.hash.slice(1));
+  if ($$('#nav button').some(b => b.dataset.tab === want)) show(want);
+});
+</script>
+</body>
+</html>

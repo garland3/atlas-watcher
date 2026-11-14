@@ -308,6 +308,11 @@ atlas-watcher/
 │   ├── usage.py                    # token/cost telemetry + `costs` aggregation
 │   ├── errors.py                   # TransientInfraError + stderr classifier
 │   ├── health.py                   # pass summary, rate-limited alerts, status data
+│   ├── ui.py                       # `ui` subcommand: local read-only web dashboard
+│   │                               #   (+ ui_static/index.html, one inline-CSS/JS page)
+│   ├── mcp_server.py               # `mcp` subcommand: read-only stdio MCP server
+│   │                               #   (open_dashboard iframe + watcher_status); FastMCP
+│   │                               #   imported only here
 │   ├── locks.py                    # flock: ledger writes, per-repo clone
 │   ├── swarm.py                    # nine-slot tmux orchestrator + skip markers + run_role
 │   ├── planning.py                 # which slots run: gating + incremental plan
@@ -426,7 +431,29 @@ uv run atlas-watcher costs --days 7      # total recorded token/cost usage (--js
 uv run atlas-watcher prune --dry-run     # count/bytes of debris prune would free
 uv run atlas-watcher prune --days 14     # delete debris older than 14 days
 uv run atlas-watcher untrack-ignored     # PRINT `git rm --cached` cmds for tracked debris
+uv run atlas-watcher mcp                 # stdio MCP server: show the UI in a chat canvas
+uv run atlas-watcher ui                  # local web dashboard on 127.0.0.1:8787 (read-only,
+                                         #   one action: clear an item's failed ledger rows)
 ```
+
+`ui` (module `ui.py`) is stdlib-only and binds loopback; a non-loopback `--host`
+needs `--allow-remote` (there is no authentication). Its single mutation,
+`POST /api/clear-failures`, calls `ledger.clear_failed` (same flock + atomic
+rewrite as `reconcile`) and is guarded by a per-run token header plus a
+same-origin check. Settings are shown redacted; `secrets.env` is never read.
+
+`mcp` (module `mcp_server.py`) is a read-only stdio MCP server for a chat app
+(ATLAS) that can show a canvas iframe. Tools: `open_dashboard(view)` returns the
+iframe dict (`results`/`artifacts`/`display`) pointing at `UI_PUBLIC_URL#<tab>`,
+or no `display` if a 2 s probe finds the UI down; `watcher_status()` returns
+plain data from `ui.api_overview()` in-process. No tool mutates anything. It
+logs to stderr only (stdout is the protocol). `UI_FRAME_ANCESTORS` (comma-
+separated `http(s)://host[:port]` origins, empty by default) lets those origins
+frame the UI: CSP `frame-ancestors <origins>` and no `X-Frame-Options`; a bad
+value stops the UI from starting. The UI has no login, so keep `UI_PUBLIC_URL`
+on loopback and register the MCP entry for the admin group only. The page's own
+POSTs stay same-origin to the UI (no cookies are used), so the token/Origin
+guard is unaffected by framing.
 
 `prune` (module `prune.py`) deletes only runtime debris (`.logs/`,
 `.runners/`, `.sentinels/`, `perspectives/.*.prompt.md`, `*.log`,

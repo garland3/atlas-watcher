@@ -102,6 +102,50 @@ env -i HOME=$HOME PATH=/home/garlan/.local/bin:/usr/bin:/bin \
 
 If that succeeds, the real cron line will too.
 
+## Web UI
+
+```bash
+uv run atlas-watcher ui                  # http://127.0.0.1:8787/
+uv run atlas-watcher ui --port 9000
+```
+
+A local dashboard over the same data as `status`, `costs` and `config`:
+Overview (last pass, 24h/7d ledger counts, cooldowns, items in backoff or
+exhausted), Items (filter by repo, status and kind), Review detail (slots,
+plan, usage, security verdict, the posted text), Vendors (cooldowns and the
+role fallback lists), Costs, Security queue and Settings.
+
+It is read-only with one exception: **Clear failures** on a failed item
+removes that item's `failed` ledger rows at its current key, so the next pass
+retries it. Config editing, cooldown clearing and triggering scans are not
+available.
+
+It binds to `127.0.0.1` and has no authentication, so a non-loopback `--host`
+is refused unless you pass `--allow-remote`. Settings are shown with anything
+named like a key, token, secret, password or credential redacted. The page is
+one file with inline CSS/JS and makes no outside requests.
+
+
+### Showing the UI in a chat canvas (MCP)
+
+```bash
+uv run atlas-watcher mcp     # stdio MCP server; tools: open_dashboard, watcher_status
+```
+
+`open_dashboard(view)` returns the UI as an iframe (`view` is one of overview,
+items, vendors, costs, security, settings; it becomes the URL fragment), and
+`watcher_status()` returns last-pass and 24 h counts as plain data. Both are
+read-only. Settings (in `config.env` / `config.local.env`):
+
+- `UI_PUBLIC_URL` (default `http://127.0.0.1:8787`): the URL handed to the chat
+  app. `atlas-watcher ui` must already be running there; otherwise the tool
+  says so and returns no iframe.
+- `UI_FRAME_ANCESTORS` (default empty): origins allowed to frame the UI, e.g.
+  `https://atlas.example.com`. Empty keeps `X-Frame-Options: DENY`.
+
+The UI has no login: keep `UI_PUBLIC_URL` on loopback and register the MCP
+server for admins only.
+
 ## Configuration
 
 Edit `config.env` (or override in `config.local.env`, gitignored). See the

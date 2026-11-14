@@ -449,6 +449,14 @@ class Settings(BaseSettings):
     # config.local.env, never config.env (editing rule 14).
     security_exempt_repos: Annotated[list[str], NoDecode] = []
 
+    # Web UI (`atlas-watcher ui`) as seen by the `mcp` subcommand and by a
+    # framing parent. UI_PUBLIC_URL is where the MCP server tells a chat app
+    # to load the UI (keep it loopback: the UI has no login).
+    # UI_FRAME_ANCESTORS: comma-separated origins (scheme://host[:port]) that
+    # may frame the UI; empty = nobody may (X-Frame-Options DENY).
+    ui_public_url: str = "http://127.0.0.1:8787"
+    ui_frame_ancestors: Annotated[list[str], NoDecode] = []
+
     @field_validator("agent_env_allowlist", "agent_config_paths",
                      "agent_sandbox_binds", "diff_exclude_paths",
                      "gating_ui_paths", "gating_docs_paths",
@@ -459,7 +467,8 @@ class Settings(BaseSettings):
             return [r.strip() for r in v.split(",") if r.strip()]
         return v
 
-    @field_validator("repos", "security_exempt_repos", mode="before")
+    @field_validator("repos", "security_exempt_repos", "ui_frame_ancestors",
+                     mode="before")
     @classmethod
     def _parse_repos(cls, v):
         if isinstance(v, str):

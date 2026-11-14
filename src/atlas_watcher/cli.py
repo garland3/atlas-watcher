@@ -8,6 +8,8 @@
     atlas-watcher audit-init               # bootstrap the audit-record repo
     atlas-watcher sync                     # commit & push the audit trail
     atlas-watcher config                   # show resolved settings
+    atlas-watcher ui                       # local web dashboard (read-only)
+    atlas-watcher mcp                      # stdio MCP server (dashboard in a chat canvas)
 """
 from __future__ import annotations
 
@@ -419,6 +421,32 @@ def audit_init() -> None:
                "verbatim upstream diffs), then push once:")
     typer.echo(f"  git -C {root} add -A && git -C {root} commit -m 'initial audit record'")
     typer.echo(f"  git -C {root} push -u origin main")
+
+
+@app.command("ui")
+def ui_cmd(
+    host: str = typer.Option("127.0.0.1", "--host",
+                             help="Address to bind (loopback by default)."),
+    port: int = typer.Option(8787, "--port", min=0, max=65535),
+    allow_remote: bool = typer.Option(
+        False, "--allow-remote",
+        help="Allow a non-loopback --host. The UI has NO authentication."),
+) -> None:
+    """Serve the local web dashboard (read-only, one 'clear failures' action)."""
+    from . import ui as ui_mod
+    try:
+        ui_mod.check_bind(host, allow_remote)
+    except ValueError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(2)
+    ui_mod.serve(host, port, allow_remote)
+
+
+@app.command("mcp")
+def mcp_cmd() -> None:
+    """Run the read-only MCP server on stdio (shows the UI in a chat canvas)."""
+    from . import mcp_server
+    mcp_server.run()
 
 
 @app.command()
