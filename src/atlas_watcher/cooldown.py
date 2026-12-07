@@ -218,6 +218,36 @@ def _line_match(line: str, anchored: bool) -> tuple[bool, bool]:
     return False, False
 
 
+def _final_error_event(text: str, exclude_text: str | None) -> str | None:
+    """The ``error`` payload of the log's LAST non-empty line, if that line
+    is a CLI's own structured error event (one JSON object with
+    ``"type": "error"``), else None.
+
+    opencode in JSON mode reports a provider failure as a single JSON line
+    that can be several KB long (a 402 "requires more credits" event embeds
+    the provider's whole response body). :func:`log_tail` keeps only the
+    last ``LIMIT_OUTPUT_MAX`` characters and drops the partial first line,
+    so such an event vanished entirely and a spent balance was recorded as
+    an ordinary failure. Only the final line qualifies (where a CLI prints
+    its own last word), and an echoed prompt line never does.
+    """
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    last = lines[-1].strip()
+    if not (last.startswith("{") and last.endswith("}")):
+        return None
+    if normalize_line(last) in echo_lines(exclude_text):
+        return None
+    try:
+        event = json.loads(last)
+    except ValueError:
+        return None
+    if not isinstance(event, dict) or event.get("type") != "error":
+        return None
+    return json.dumps(event.get("error", ""))
+
+
 def classify_limit(text: str, anchored: bool = False, *,
                    exclude_text: str | None = None) -> LimitInfo | None:
     """Return details if ``text`` looks like an agent rate/session limit.
@@ -255,6 +285,12 @@ def classify_limit(text: str, anchored: bool = False, *,
     """
     if not text:
         return None
+    if not anchored and (detail := _final_error_event(text, exclude_text)):
+        for p in _LIMIT_PATTERNS:
+            if m := re.search(p, detail, re.IGNORECASE):
+                start = max(0, m.start() - 40)
+                return LimitInfo(reason=detail[start:start + 200].strip(),
+                                 reset_ts=_parse_reset(detail), strong=True)
     if len(text) > LIMIT_OUTPUT_MAX:
         if anchored:
             return None

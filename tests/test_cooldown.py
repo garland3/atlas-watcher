@@ -183,3 +183,39 @@ def test_payment_required_balance_exhausted_is_a_limit():
     info = cooldown.classify_limit(text)
     assert info is not None and info.strong is True
     assert cooldown.classify_limit("Credits have been depleted.") is not None
+
+
+def _opencode_402_event(pad: int = 6000) -> str:
+    """One JSON line shaped like opencode's provider.quota event: the
+    provider's whole response body is embedded, so it exceeds
+    LIMIT_OUTPUT_MAX on its own."""
+    msg = ("This request requires more credits, or fewer max_tokens. You "
+           "requested up to 256000 tokens, but can only afford 26277.")
+    body = json.dumps({"error": {"message": msg, "code": 402,
+                                 "metadata": {"raw": "x" * pad}}})
+    return json.dumps({"type": "error", "timestamp": 1,
+                       "error": {"type": "provider.quota", "message": msg,
+                                 "status": 402,
+                                 "response": {"body": body}}}) + "\n"
+
+
+def test_long_single_line_structured_402_is_a_limit():
+    text = _opencode_402_event()
+    assert len(text) > cooldown.LIMIT_OUTPUT_MAX
+    info = cooldown.classify_limit(text)
+    assert info is not None and "requires more credits" in info.reason
+    # Output of a run that SUCCEEDED is never classified this way.
+    assert cooldown.classify_limit(text, anchored=True) is None
+
+
+def test_structured_error_event_only_counts_as_the_final_line():
+    # Upstream text cannot plant it mid-log: a later line is the CLI's last word.
+    text = _opencode_402_event() + "plain crash output\n"
+    assert cooldown.classify_limit(text) is None
+    # Nor as an echo of the prompt we sent.
+    event = _opencode_402_event()
+    assert cooldown.classify_limit(event, exclude_text=event) is None
+    # An error event without limit wording is not a limit.
+    other = json.dumps({"type": "error", "error": {
+        "type": "provider.no-route", "message": "Model unavailable: x"}})
+    assert cooldown.classify_limit(other + "\n") is None

@@ -106,6 +106,8 @@ _AUTH_PATTERNS = (
     r"\binvalid (api |auth )?key\b",
     r"\b(api |auth )?key (is )?invalid\b",
     r"\bnot (logged in|authenticated)\b",
+    # grok's native CLI with no login state: "Not signed in. To authenticate..."
+    r"^\W*(?:error:\s*)?not signed in\b",
     r"\bplease (run )?/?log ?in\b",
     r"\blogin required\b",
     # opencode when the provider has no credentials in this environment
@@ -352,10 +354,33 @@ def _kill_session(sid: int) -> int:
     return killed
 
 
+def _tmux_socket() -> str:
+    """Name of the tmux server socket the swarm uses (``tmux -L``).
+
+    Never the operator's default server. A tmux window starts from the
+    SERVER's environment, not the launching process's, and the runner's
+    ``env -i`` allowlist re-exports credentials BY NAME from that
+    environment. On the default socket the server is whatever the operator
+    (or a login session after a reboot) happened to start first, without
+    the credentials the harness loaded from its secrets file, so every
+    sandboxed agent that needs one (opencode on OpenRouter) failed with
+    "Model unavailable" and the swarm silently lost those vendors. A
+    per-process socket makes the server a child of this harness process,
+    so its environment is exactly the harness's; it exits with its last
+    session.
+    """
+    return f"atlas-watcher-{os.getpid()}"
+
+
+def _tmux(*args: str) -> list[str]:
+    """argv for a tmux command against the swarm's own server."""
+    return ["tmux", "-L", _tmux_socket(), *args]
+
+
 def _pane_pids(session: str) -> list[int]:
     """PIDs of a tmux session's pane processes (= session ids of the runners)."""
     out = subprocess.run(
-        ["tmux", "list-panes", "-s", "-t", session, "-F", "#{pane_pid}"],
+        _tmux("list-panes", "-s", "-t", session, "-F", "#{pane_pid}"),
         capture_output=True, text=True, check=False, timeout=30,
     ).stdout
     return [int(x) for x in out.split() if x.isdigit()]
@@ -401,7 +426,7 @@ def _write_runner(
 
 def _session_alive(session: str) -> bool:
     return subprocess.run(
-        ["tmux", "has-session", "-t", session],
+        _tmux("has-session", "-t", session),
         capture_output=True, check=False,
     ).returncode == 0
 
@@ -659,7 +684,7 @@ def _launch_round(session: str, launches: list[tuple[_Plan, str]],
             done=pl.done_path,
         )
 
-    subprocess.run(["tmux", "kill-session", "-t", session],
+    subprocess.run(_tmux("kill-session", "-t", session),
                    check=False, capture_output=True)
     # The session is anchored by a plain shell window that stays alive for
     # the whole round: agents that fail INSTANTLY (a limit printed before
@@ -667,22 +692,22 @@ def _launch_round(session: str, launches: list[tuple[_Plan, str]],
     # creations, and the remaining new-window calls would fail. The anchor
     # window idles; it never reads the prompt (runners redirect stdin).
     subprocess.run(
-        ["tmux", "new-session", "-d", "-s", session, "-x", "220", "-y", "50"],
+        _tmux("new-session", "-d", "-s", session, "-x", "220", "-y", "50"),
         check=True,
     )
     subprocess.run(
-        ["tmux", "set-option", "-w", "-t", session, "remain-on-exit", "on"],
+        _tmux("set-option", "-w", "-t", session, "remain-on-exit", "on"),
         check=False, capture_output=True,
     )
     for pl, _ in launches:
         subprocess.run(
-            ["tmux", "new-window", "-t", session, "-n", pl.perspective.name,
-             "bash", str(pl.runner_path)],
+            _tmux("new-window", "-t", session, "-n", pl.perspective.name,
+                  "bash", str(pl.runner_path)),
             check=True,
         )
 
     list_out = subprocess.run(
-        ["tmux", "list-windows", "-t", session, "-F", "#{window_name}"],
+        _tmux("list-windows", "-t", session, "-F", "#{window_name}"),
         capture_output=True, text=True, check=True,
     ).stdout.split()
     expected = {pl.perspective.name for pl, _ in launches}
@@ -733,7 +758,7 @@ def _wait_round(session: str, launches: list[tuple[_Plan, str]]) -> None:
         panes = _pane_pids(session)
     except Exception:  # noqa: BLE001 - reaping is best effort
         panes = []
-    subprocess.run(["tmux", "kill-session", "-t", session],
+    subprocess.run(_tmux("kill-session", "-t", session),
                    check=False, capture_output=True)
     for pid in panes:
         # tmux only HUPs a pane; reap whatever the agents left running.
@@ -1049,7 +1074,7 @@ def run_swarm(repo: str, pr_number: int, checkout: Path,
         log(f"swarm round {round_no} started: tmux session={session}, "
             f"{len(launches)}/{len(plans)} agents "
             f"(resuming {len(plans) - len(pending)})")
-        log(f"attach with: tmux attach -t {session}")
+        log(f"attach with: tmux -L {_tmux_socket()} attach -t {session}")
         _wait_round(session, launches)
         _collect_usage(launches, out_dir)
         failures = _classify_round(launches, record, seen_vendors, excluded,

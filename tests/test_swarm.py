@@ -399,6 +399,66 @@ def test_opencode_missing_provider_credentials_is_an_auth_failure(tmp_path):
     assert swarm._auth_from_logs(log) is True
 
 
+
+def test_grok_not_signed_in_is_an_auth_failure(tmp_path):
+    """grok's CLI with no login prints this on stderr; it must fail over to
+    the next candidate instead of stubbing the slot."""
+    log = tmp_path / "security.grok.stderr.log"
+    log.write_text(
+        "Not signed in. To authenticate without a browser, run:\n"
+        "  grok login --device-code\n\n"
+        "Error: Not signed in. To authenticate without a browser, run:\n",
+        encoding="utf-8")
+    assert swarm._auth_from_logs(log) is True
+    # Review prose that merely mentions it mid-sentence is not an auth error.
+    log.write_text("The handler returns 200 when the user is not signed in.\n",
+                   encoding="utf-8")
+    assert swarm._auth_from_logs(log) is False
+
+
+def test_swarm_tmux_uses_its_own_server(monkeypatch):
+    """A tmux window inherits the SERVER's environment. The swarm must never
+    reuse the operator's default server (started by whoever logged in first,
+    without the harness's credentials): every tmux call names a socket that
+    belongs to this harness process."""
+    import inspect
+    import os
+    argv = swarm._tmux("has-session", "-t", "s")
+    assert argv[:3] == ["tmux", "-L", f"atlas-watcher-{os.getpid()}"]
+    assert argv[3:] == ["has-session", "-t", "s"]
+    src = inspect.getsource(swarm)
+    # The only bare ["tmux", ...] argv is the one inside _tmux itself.
+    assert src.count('["tmux"') == 1
+    assert '"tmux", "-L"' in src
+
+
+def test_swarm_tmux_server_gets_harness_credentials(tmp_path, monkeypatch):
+    """End to end on a real tmux: a runner launched in the swarm's server
+    sees a credential that exists only in the harness process's env, even
+    when the operator's default server lacks it."""
+    import os
+    import shutil
+    import subprocess
+    if not shutil.which("tmux"):
+        pytest.skip("tmux not installed")
+    monkeypatch.setenv("ATLAS_TEST_CRED", "from-harness")
+    out = tmp_path / "seen"
+    session = f"atlas-test-{os.getpid()}"
+    try:
+        subprocess.run(swarm._tmux("new-session", "-d", "-s", session,
+                                   "bash", "-c",
+                                   f'printf %s "${{ATLAS_TEST_CRED-}}" > {out}'),
+                       check=True, timeout=30)
+        for _ in range(50):
+            if out.is_file():
+                break
+            time.sleep(0.1)
+    finally:
+        subprocess.run(swarm._tmux("kill-server"), check=False,
+                       capture_output=True)
+    assert out.read_text() == "from-harness"
+
+
 # --- salvage of printed reviews; auth classifier vs review prose ----------
 
 REVIEW = ("## Findings\n" + "\n".join(

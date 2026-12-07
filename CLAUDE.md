@@ -476,8 +476,8 @@ the agents that actually need it, not the whole swarm.
 Watch a live swarm from another shell:
 
 ```bash
-tmux ls                          # find swarm-pr-<n>-<pid>
-tmux attach -t swarm-pr-42-12345
+ls /tmp/tmux-$(id -u)/            # the swarm's own server: atlas-watcher-<pid>
+tmux -L atlas-watcher-12345 attach -t swarm-<owner>-<name>-pr-42-12345
 ```
 
 To override settings without editing `config.env`, drop a `config.local.env`
@@ -1014,6 +1014,13 @@ there (with a default) before referencing them.
     `_write_runner` and `_launch_single` use `sandbox.wrap`; any new
     agent-launch path must too, and must give the agent an empty cwd, never
     the checkout. Keep tests of both paths (tests/test_sandbox.py) green.
+    The swarm therefore runs on its OWN tmux server (`swarm._tmux`: `tmux -L
+    atlas-watcher-<pid>`), started by the harness process, so the server's
+    environment is the harness's (including credentials loaded from
+    `secrets.env`). On the default socket, a server started by an
+    interactive login after a reboot lacked `OPENROUTER_API_KEY`, and every
+    sandboxed opencode agent failed "Model unavailable" (provider.no-route).
+    Every tmux call in `swarm.py` must go through `_tmux`.
 14. **Never name any other repo — anywhere in this repo or its git history.**
     This codebase is public. The only repos that may appear by name are
     `sandialabs/atlas-ui-3` (the default upstream), `garland3/atlas-watcher`
